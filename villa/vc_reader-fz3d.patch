@@ -1,0 +1,2322 @@
+diff --git a/vc_reader/CMakeLists.txt b/vc_reader/CMakeLists.txt
+index 571d477..8c100b1 100644
+--- a/vc_reader/CMakeLists.txt
++++ b/vc_reader/CMakeLists.txt
+@@ -45,6 +45,7 @@ endif()
+ find_package(nlohmann_json CONFIG REQUIRED)
+ include(cmake/NativeTargets.cmake)
+ add_subdirectory(third_party/volcomp)
++add_subdirectory(third_party/fz3d)
+ find_package(CURL 7.65 REQUIRED)
+ find_package(ZLIB REQUIRED)
+ find_package(SQLite3 3.24 REQUIRED)
+diff --git a/vc_reader/cmake/InstallNative.cmake b/vc_reader/cmake/InstallNative.cmake
+index c5026a3..4aa403c 100644
+--- a/vc_reader/cmake/InstallNative.cmake
++++ b/vc_reader/cmake/InstallNative.cmake
+@@ -4,7 +4,7 @@ if(VC_READER_ENABLE_CUDA)
+     list(APPEND _vc_native_targets vc_reader_transform_cuda)
+ endif()
+ if(VC_READER_BUILD_READER)
+-    list(APPEND _vc_native_targets vc_reader_native vc_reader_volcomp)
++    list(APPEND _vc_native_targets vc_reader_native vc_reader_volcomp vc_reader_fz3d)
+     if(VC_READER_BUILD_C_API)
+         list(APPEND _vc_native_targets vc_reader_c)
+     endif()
+diff --git a/vc_reader/cmake/NativeReader.cmake b/vc_reader/cmake/NativeReader.cmake
+index 9a866ce..7107ddf 100644
+--- a/vc_reader/cmake/NativeReader.cmake
++++ b/vc_reader/cmake/NativeReader.cmake
+@@ -102,7 +102,7 @@ target_include_directories(vc_reader_native PUBLIC
+     $<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/../include>
+     $<INSTALL_INTERFACE:include>)
+ target_link_libraries(vc_reader_native PUBLIC vc_reader::thinning vc_reader::headers CURL::libcurl PkgConfig::BLOSC PkgConfig::BLOSC2 PkgConfig::ZSTD PkgConfig::LZ4
+-    SQLite::SQLite3 vc_delta3d::vc_delta3d ZLIB::ZLIB vc_reader::volcomp vc_reader::sftp Threads::Threads nlohmann_json::nlohmann_json
++    SQLite::SQLite3 vc_delta3d::vc_delta3d ZLIB::ZLIB vc_reader::volcomp vc_reader::fz3d vc_reader::sftp Threads::Threads nlohmann_json::nlohmann_json
+     PRIVATE vc_reader::catalog TIFF::TIFF PNG::PNG JPEG::JPEG)
+ 
+ 
+diff --git a/vc_reader/docs/cpp.md b/vc_reader/docs/cpp.md
+index ff2b0f0..701fd42 100644
+--- a/vc_reader/docs/cpp.md
++++ b/vc_reader/docs/cpp.md
+@@ -31,7 +31,7 @@ and cuFFT. No Python development files are needed when Python is disabled.
+ Native headers and shared CPU scheduling require Boost headers; the MPMC queue does not link a Boost runtime library. Install `libboost-dev` on Ubuntu or `boost` with Homebrew. The installed headers target propagates the dependency to C++ consumers.
+ 
+ Reader dependencies are libcurl, c-blosc, zstd, zlib, LZ4, SQLite, libtiff, libpng,
+-libjpeg, nlohmann-json, and VC-Delta3D. The volcomp codec is vendored under `third_party/volcomp`. CMake uses an installed VC-Delta3D package or fetches its pinned
++libjpeg, nlohmann-json, and VC-Delta3D. The volcomp and fz3d codecs are vendored under `third_party`. CMake uses an installed VC-Delta3D package or fetches its pinned
+ revision. A transforms-only build uses `VC_READER_BUILD_READER=OFF` and needs
+ none of these reader dependencies.
+ 
+diff --git a/vc_reader/docs/source-reading.md b/vc_reader/docs/source-reading.md
+index a818851..fd1a2fb 100644
+--- a/vc_reader/docs/source-reading.md
++++ b/vc_reader/docs/source-reading.md
+@@ -207,8 +207,8 @@ preserves explicitly shared cache ownership.
+ The shared `ZarrReader` and `ZarrGroup` support v2 and the v3 layouts used by the
+ published ink labels and CT exports: regular grids, default/v2 chunk keys, bytes
+ serialization, optional Blosc, Zstd, gzip, zlib (`numcodecs.zlib`), LZ4
+-(`numcodecs.lz4`) or volcomp compression, and `sharding_indexed`. Zarr v2
+-arrays additionally accept LZW and vc-delta3d compressors. volcomp chunks are 128³ uint8. Unsupported codec
++(`numcodecs.lz4`), volcomp or fz3d compression, and `sharding_indexed`. Zarr v2
++arrays additionally accept LZW and vc-delta3d compressors. volcomp chunks are 128³ uint8; fz3d chunks are 64³ or 128³ uint8. Unsupported codec
+ pipelines/storage transformers fail explicitly. Shard indexes support
+ little-endian bytes with optional CRC32C and either index location, following the
+ [Zarr sharding specification](https://zarr-specs.readthedocs.io/en/latest/v3/codecs/sharding-indexed/index.html).
+diff --git a/vc_reader/include/vc_reader/zarr_write.hpp b/vc_reader/include/vc_reader/zarr_write.hpp
+index 77f7f80..a9b0399 100644
+--- a/vc_reader/include/vc_reader/zarr_write.hpp
++++ b/vc_reader/include/vc_reader/zarr_write.hpp
+@@ -76,7 +76,7 @@ void createObjectArray(const std::filesystem::path& path, const Index& shape, co
+ // ---- codecs on plain bytes -------------------------------------------------------------
+ 
+ // `data` encoded by a numcodecs compressor config ({"id": "blosc", "cname": ...}; null copies),
+-// as a chunk of `itemsize`-byte elements. `shape` is only read by vc-delta3d and volcomp. vc-delta3d
++// as a chunk of `itemsize`-byte elements. `shape` is only read by vc-delta3d, volcomp and fz3d. vc-delta3d
+ // stores 3-D shapes, and 4-D ones when the config has a "channel_axis" of "first" or "last".
+ // vc-delta3d reads an optional "predictor" (CreateOptions::delta3dPredictor).
+ std::vector<std::uint8_t> compressBytes(const Json& compressor, std::span<const std::uint8_t> data, std::size_t itemsize = 1,
+@@ -92,7 +92,7 @@ std::vector<std::uint8_t> decompressZstdFrame(std::span<const std::uint8_t> data
+ struct CreateOptions {
+     Index shape, chunks;
+     std::string dtype = "|u1";       // numpy typestr: |u1, <u2, <f4, ...
+-    std::string compressor = "blosc";  // "" or "none", blosc, zstd, zlib, gzip, lz4, vc-delta3d, volcomp
++    std::string compressor = "blosc";  // "" or "none", blosc, zstd, zlib, gzip, lz4, vc-delta3d, volcomp, fz3d
+     // blosc clevel, zstd/zlib/gzip level, lz4 acceleration; volcomp's quantiser step q
+     // (0 lossless). Values <= 0 choose the codec default (blosc 3, zstd 3, volcomp q 8).
+     int level = -1;
+diff --git a/vc_reader/src/cpp/codecs.hpp b/vc_reader/src/cpp/codecs.hpp
+index 20a9eaa..04cfc82 100644
+--- a/vc_reader/src/cpp/codecs.hpp
++++ b/vc_reader/src/cpp/codecs.hpp
+@@ -1,4 +1,4 @@
+-// Chunk codecs implemented in C++: raw, blosc, zstd, zlib/gzip, LZ4, LZW, vc-delta3d and volcomp.
++// Chunk codecs implemented in C++: raw, blosc, zstd, zlib/gzip, LZ4, LZW, vc-delta3d, volcomp and fz3d.
+ // Every codec but LZW also encodes (Zarr writes and disk caches). The packbits filter goes
+ // in front of any of them.
+ #pragma once
+@@ -7,6 +7,7 @@
+ #include "decoder_context.hpp"
+ 
+ #include <blosc.h>
++#include <fz3d.h>
+ #include <lz4.h>
+ #include <volcomp_lib.h>
+ #include <zlib.h>
+@@ -28,7 +29,7 @@
+ 
+ namespace vcr {
+ 
+-enum class Codec { Raw, Blosc, Zstd, Zlib, Gzip, Lz4, Lzw, Delta3d, Volcomp };
++enum class Codec { Raw, Blosc, Zstd, Zlib, Gzip, Lz4, Lzw, Delta3d, Volcomp, Fz3d };
+ 
+ inline Codec parse_codec(const std::string& id)
+ {
+@@ -50,6 +51,8 @@ inline Codec parse_codec(const std::string& id)
+         return Codec::Delta3d;
+     if (id == "volcomp")
+         return Codec::Volcomp;
++    if (id == "fz3d")
++        return Codec::Fz3d;
+     throw std::invalid_argument("C++ reader does not support codec '" + id + "'");
+ }
+ 
+@@ -87,6 +90,12 @@ inline void inflate_exact(const std::uint8_t* src, std::size_t n, std::uint8_t*
+                                  (status == Z_STREAM_END ? "" : " (corrupt or truncated stream)"));
+ }
+ 
++// The edge of a cubic uint8 chunk that fz3d stores (64 or 128), or 0.
++inline int fz3d_edge(std::size_t bytes)
++{
++    return bytes == 64 * 64 * 64 ? 64 : bytes == 128 * 128 * 128 ? 128 : 0;
++}
++
+ // Decodes `n` stored bytes into exactly `dst_n` bytes at `dst`; throws on corrupt input.
+ inline void decode(Codec codec, const std::uint8_t* src, std::size_t n, std::uint8_t* dst, std::size_t dst_n)
+ {
+@@ -148,6 +157,14 @@ inline void decode(Codec codec, const std::uint8_t* src, std::size_t n, std::uin
+             throw std::runtime_error(std::string("volcomp decode failed: ") + volcomp_lib_status_string(status));
+         return;
+     }
++    case Codec::Fz3d: {
++        const int edge = fz3d_edge(dst_n);
++        if (!edge)
++            throw std::runtime_error("fz3d chunks are 64^3 or 128^3 uint8, not " + std::to_string(dst_n) + " bytes");
++        if (fz3d_decode(src, n, dst, edge) != 0)
++            throw std::runtime_error("fz3d decode failed");
++        return;
++    }
+     case Codec::Delta3d:
+         if (!vc_delta3d::decompressInto(std::span(reinterpret_cast<const std::byte*>(src), n),
+                                         std::span(reinterpret_cast<std::byte*>(dst), dst_n)))
+@@ -311,6 +328,18 @@ inline std::vector<std::uint8_t> encode(Codec codec, const EncodeOptions& o, con
+         out.shrink_to_fit();  // the bound is ~14 MiB; chunks are usually 20-200 KiB
+         return out;
+     }
++    case Codec::Fz3d: {
++        const int edge = fz3d_edge(n);
++        if (!edge || itemsize != 1 || shape != std::vector<std::int64_t>{edge, edge, edge})
++            throw std::invalid_argument("fz3d stores 64^3 or 128^3 uint8 chunks");
++        out.resize(fz3d_bound(edge));
++        std::size_t written = 0;
++        if (fz3d_encode(src, edge, out.data(), out.size(), &written) != 0)
++            throw std::runtime_error("fz3d encode failed");
++        out.resize(written);
++        out.shrink_to_fit();
++        return out;
++    }
+     }
+     throw std::invalid_argument("unknown codec");
+ }
+diff --git a/vc_reader/src/cpp/zarr/format.hpp b/vc_reader/src/cpp/zarr/format.hpp
+index 00753c7..fe67245 100644
+--- a/vc_reader/src/cpp/zarr/format.hpp
++++ b/vc_reader/src/cpp/zarr/format.hpp
+@@ -24,5 +24,5 @@ inline const std::map<std::string, std::string> v3Types{
+ inline const std::map<std::string, std::string> v3Compressors{
+     {"blosc", "blosc"}, {"zstd", "zstd"}, {"gzip", "gzip"},
+     {"numcodecs.zlib", "zlib"}, {"numcodecs.lz4", "lz4"},
+-    {"vc-delta3d", "vc-delta3d"}, {"volcomp", "volcomp"}};
++    {"vc-delta3d", "vc-delta3d"}, {"volcomp", "volcomp"}, {"fz3d", "fz3d"}};
+ }  // namespace vcr::zarr::detail
+diff --git a/vc_reader/src/cpp/zarr/meta.cpp b/vc_reader/src/cpp/zarr/meta.cpp
+index 98ff609..c629bbc 100644
+--- a/vc_reader/src/cpp/zarr/meta.cpp
++++ b/vc_reader/src/cpp/zarr/meta.cpp
+@@ -18,7 +18,7 @@ const std::map<std::string, std::string>& supportedCompressors()
+ {
+     static const std::map<std::string, std::string> ids{
+         {"blosc", "blosc"}, {"zstd", "zstd"}, {"zlib", "zlib"}, {"gzip", "gzip"}, {"lz4", "lz4"}, {"lzw", "lzw"},
+-        {"imagecodecs_lzw", "lzw"}, {"vc-delta3d", "vc-delta3d"}, {"volcomp", "volcomp"}};
++        {"imagecodecs_lzw", "lzw"}, {"vc-delta3d", "vc-delta3d"}, {"volcomp", "volcomp"}, {"fz3d", "fz3d"}};
+     return ids;
+ }
+ 
+diff --git a/vc_reader/src/cpp/zarr/writer.cpp b/vc_reader/src/cpp/zarr/writer.cpp
+index 2bff769..6070328 100644
+--- a/vc_reader/src/cpp/zarr/writer.cpp
++++ b/vc_reader/src/cpp/zarr/writer.cpp
+@@ -117,6 +117,8 @@ Json compressorConfig(const CreateOptions& options)
+     }
+     if (id == "volcomp")
+         return {{"id", "volcomp"}, {"q", level >= 0 ? double(level) : 8.0}};
++    if (id == "fz3d")
++        return {{"id", "fz3d"}};
+     throw std::invalid_argument("cannot write Zarr chunks compressed with '" + id + "'");
+ }
+ 
+@@ -495,6 +497,8 @@ Writer Writer::create(const fs::path& path, const CreateOptions& options, const
+     const auto codec = parse_chunk_codec(meta.codec());
+     if (codec == Codec::Volcomp && (meta.itemsize() != 1 || meta.chunks != Index{128, 128, 128}))
+         throw std::invalid_argument("volcomp requires uint8 data and 128^3 chunks");
++    if (codec == Codec::Fz3d && (meta.dtype.substr(1) != "u1" || (meta.chunks != Index{64, 64, 64} && meta.chunks != Index{128, 128, 128})))
++        throw std::invalid_argument("fz3d requires uint8 data and 64^3 or 128^3 chunks");
+     if (codec == Codec::Delta3d &&
+         (!delta3d_layout_supported(meta.chunks.size(), encodeOptions(meta.compressor).channel_axis) ||
+          meta.type.kind != 'u' || meta.itemsize() > 2))
+diff --git a/vc_reader/src/vc_reader/reader/writer.py b/vc_reader/src/vc_reader/reader/writer.py
+index 5db1fb0..9843607 100644
+--- a/vc_reader/src/vc_reader/reader/writer.py
++++ b/vc_reader/src/vc_reader/reader/writer.py
+@@ -28,7 +28,7 @@ def _write_access(location: str, auth: Any):
+ 
+ def compress_bytes(data: Any, compressor: dict[str, Any] | None, *, itemsize: int = 1, shape: Sequence[int] = ()) -> bytes:
+     """``data``, any contiguous buffer, encoded by a numcodecs compressor config, such as ``{"id": "blosc", "cname": "zstd", "clevel": 1,
+-    "shuffle": 1}``, as elements of ``itemsize`` bytes. ``shape`` is only read by vc-delta3d and volcomp.
++    "shuffle": 1}``, as elements of ``itemsize`` bytes. ``shape`` is only read by vc-delta3d, volcomp and fz3d.
+     """
+     return _reader.compress_bytes(np.frombuffer(data, np.uint8), compressor, int(itemsize), [int(n) for n in shape])
+ 
+@@ -196,7 +196,7 @@ class ZarrWriter:
+         skip_empty: bool = False,
+         auth: Any = "aws",
+     ) -> ZarrWriter:
+-        """Create an array. ``compressor``: None, blosc, zstd, zlib, gzip, lz4, vc-delta3d or volcomp;
++        """Create an array. ``compressor``: None, blosc, zstd, zlib, gzip, lz4, vc-delta3d, volcomp or fz3d;
+         ``cname`` and ``shuffle`` (0 none, 1 byte, 2 bit) configure blosc. ``level`` <= 0 is the codec's
+         default. vc-delta3d stores 3-D and channel-first 4-D (CZYX) uint8 or uint16 chunks. ``overwrite``
+         replaces whatever is at the path. ``skip_empty`` does not store chunks that come out entirely ``fill_value``. ``shards`` is a v3 array's outer shape in elements. ``packbits``
+diff --git a/vc_reader/tests/cpp/test_native_codecs.cpp b/vc_reader/tests/cpp/test_native_codecs.cpp
+index a536f46..3f4e1c1 100644
+--- a/vc_reader/tests/cpp/test_native_codecs.cpp
++++ b/vc_reader/tests/cpp/test_native_codecs.cpp
+@@ -1,8 +1,9 @@
+-// Chunks compressed with zlib, gzip and volcomp read back through the native reader,
++// Chunks compressed with zlib, gzip, volcomp and fz3d read back through the native reader,
+ // from Zarr v2 compressors and Zarr v3 codec pipelines (plain and sharded).
+ #include "vc_reader/zarr.hpp"
+ #include "vc_reader/native/array.hpp"
+ 
++#include <fz3d.h>
+ #include <volcomp_lib.h>
+ #include <zlib.h>
+ 
+@@ -50,6 +51,15 @@ std::vector<uint8_t> volcomp_lossless(const std::vector<uint8_t>& data)
+     return out;
+ }
+ 
++std::vector<uint8_t> fz3d_bytes(const std::vector<uint8_t>& data)
++{
++    std::vector<uint8_t> out(fz3d_bound(128));
++    size_t n = 0;
++    require(fz3d_encode(data.data(), 128, out.data(), out.size(), &n) == 0, "fz3d encode");
++    out.resize(n);
++    return out;
++}
++
+ void write_file(const fs::path& path, const std::vector<uint8_t>& bytes)
+ {
+     fs::create_directories(path.parent_path());
+@@ -132,7 +142,8 @@ int main()
+         for (size_t i = 0; i < data.size(); ++i)
+             data[i] = uint8_t(128 + 100 * std::sin(double(i % 977) * 0.05) + double(i / (kEdge * kEdge)) * 0.1);
+ 
+-        const auto zlib = deflate_bytes(data, false), gzip = deflate_bytes(data, true), volcomp = volcomp_lossless(data);
++        const auto zlib = deflate_bytes(data, false), gzip = deflate_bytes(data, true), volcomp = volcomp_lossless(data),
++                   fz3d = fz3d_bytes(data);
+         struct Case {
+             std::string name, v2, v3;
+             std::vector<uint8_t> chunk;
+@@ -141,6 +152,7 @@ int main()
+             {"zlib", R"({"id":"zlib","level":6})", R"({"name":"numcodecs.zlib","configuration":{"level":6}})", zlib},
+             {"gzip", R"({"id":"gzip","level":6})", R"({"name":"gzip","configuration":{"level":6}})", gzip},
+             {"volcomp", R"({"id":"volcomp","q":0})", R"({"name":"volcomp","configuration":{"q":0}})", volcomp},
++            {"fz3d", R"({"id":"fz3d"})", R"({"name":"fz3d","configuration":{}})", fz3d},
+         };
+         for (const auto& c : cases) {
+             const auto v2 = root / ("v2-" + c.name);
+@@ -170,7 +182,9 @@ int main()
+             failed = std::string(e.what()).find("zlib") != std::string::npos;
+         }
+         require(failed, "truncated zlib chunk must fail to decode");
+-        std::cout << "zlib, gzip and volcomp chunks passed (v2, v3, v3 sharded)\n";
++        std::vector<uint8_t> decoded(data.size());
++        require(fz3d_decode(fz3d.data(), fz3d.size() / 2, decoded.data(), 128) != 0, "truncated fz3d chunk must fail to decode");
++        std::cout << "zlib, gzip, volcomp and fz3d chunks passed (v2, v3, v3 sharded)\n";
+     } catch (const std::exception& e) {
+         std::cerr << e.what() << '\n';
+         return 1;
+diff --git a/vc_reader/tests/cpp/test_native_zarr_writer.cpp b/vc_reader/tests/cpp/test_native_zarr_writer.cpp
+index b2f202a..4b948bd 100644
+--- a/vc_reader/tests/cpp/test_native_zarr_writer.cpp
++++ b/vc_reader/tests/cpp/test_native_zarr_writer.cpp
+@@ -62,6 +62,7 @@ void codecs(const fs::path& root, int version, bool sharded = false)
+         {"none", "<u2", {8, 8, 8}},  {"blosc", "<u2", {8, 8, 8}},  {"zstd", "|u1", {8, 8, 8}},
+         {"zlib", "<f4", {8, 8, 8}},  {"gzip", "|u1", {8, 8, 8}},   {"lz4", "<u2", {8, 8, 8}},
+         {"vc-delta3d", "<u2", {8, 8, 8}}, {"volcomp", "|u1", {128, 128, 128}},
++        {"fz3d", "|u1", {64, 64, 64}},
+     };
+     for (const auto& c : cases) {
+         vcr::zarr::CreateOptions options;
+@@ -206,6 +207,8 @@ void editing(const fs::path& root, int version)
+     vcr::zarr::CreateOptions bad = options;
+     bad.compressor = "volcomp";
+     must_fail([&] { vcr::zarr::Writer::create(root / "bad", bad); }, "volcomp needs 128^3 uint8");
++    bad.compressor = "fz3d";
++    must_fail([&] { vcr::zarr::Writer::create(root / "bad", bad); }, "fz3d needs 64^3 or 128^3 uint8");
+     bad.compressor = "c3d";
+     must_fail([&] { vcr::zarr::Writer::create(root / "bad", bad); }, "unknown compressor refused");
+     require(!fs::exists(root / "bad" / ".zarray"), "refused arrays write no metadata");
+diff --git a/vc_reader/third_party/fz3d/CMakeLists.txt b/vc_reader/third_party/fz3d/CMakeLists.txt
+new file mode 100644
+index 0000000..010e407
+--- /dev/null
++++ b/vc_reader/third_party/fz3d/CMakeLists.txt
+@@ -0,0 +1,18 @@
++# fz3d: lossless u8 volumetric codec for sharp scans (64^3 or 128^3 chunks). See README.md.
++#
++# Portable: no arch flags needed. On x86-64 it compiles AVX2 and AVX-512 kernels
++# with target attributes and picks one at run time; arm64 uses NEON; other targets
++# use plain C. Every set writes and reads the same bytes. The sources need GCC or
++# Clang (Clang-cl included): built with plain MSVC the calls return an error.
++add_library(vc_reader_fz3d STATIC fz3d.c)
++add_library(vc_reader::fz3d ALIAS vc_reader_fz3d)
++set_target_properties(vc_reader_fz3d PROPERTIES EXPORT_NAME fz3d POSITION_INDEPENDENT_CODE ON)
++target_include_directories(vc_reader_fz3d PUBLIC
++    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
++    $<INSTALL_INTERFACE:include/vc_reader/fz3d>)
++if(NOT MSVC)
++    # O3 matters for the plain C and least-squares loops; strict IEEE math keeps the encoder's bytes the same everywhere.
++    target_compile_options(vc_reader_fz3d PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O3> -ffp-contract=off -fno-fast-math)
++    target_link_libraries(vc_reader_fz3d PRIVATE m)
++endif()
++install(FILES fz3d.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/vc_reader/fz3d)
+diff --git a/vc_reader/third_party/fz3d/LICENSE b/vc_reader/third_party/fz3d/LICENSE
+new file mode 100644
+index 0000000..59b9998
+--- /dev/null
++++ b/vc_reader/third_party/fz3d/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 Howard Gregory
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/vc_reader/third_party/fz3d/README.md b/vc_reader/third_party/fz3d/README.md
+new file mode 100644
+index 0000000..c54afea
+--- /dev/null
++++ b/vc_reader/third_party/fz3d/README.md
+@@ -0,0 +1,10 @@
++# fz3d
++
++Lossless codec for `uint8` chunks of 64^3 or 128^3 voxels, made for sharp, low-noise scans such as the 1.1 um ones.
++MIT licensed (see `LICENSE`). The format is described in the fz3d repository's `FORMAT.md`.
++
++`fz3d.c` holds the parts shared by every CPU and includes `fz3d_impl.h` once per instruction set (plain C, NEON, AVX2,
++AVX-512, AVX-512 with VNNI and VBMI). The best one is picked at run time, and all of them write and read the same bytes.
++`fz3d_cdf.h` is generated.
++
++Zarr v3 codec: `{"name": "fz3d", "configuration": {}}`. Zarr v2 compressor: `{"id": "fz3d"}`.
+diff --git a/vc_reader/third_party/fz3d/fz3d.c b/vc_reader/third_party/fz3d/fz3d.c
+new file mode 100644
+index 0000000..dc8e379
+--- /dev/null
++++ b/vc_reader/third_party/fz3d/fz3d.c
+@@ -0,0 +1,561 @@
++/* fz3d: lossless coder for cubic uint8 CT chunks, made for sharp, low-noise scans.
++ * A linear prediction is kept at 1/4096 of a grey level. Its fraction selects the symbol
++ * distribution, so a low-noise scan does not lose what rounding the prediction throws away.
++ * Rows are decoded in waves t = y + 4z, up to 32 rows at once.
++ * FORMAT.md describes the bytes. The code that depends on the CPU is in fz3d_impl.h, compiled
++ * once per instruction set below and chosen at run time. */
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC optimize("fp-contract=off") /* same encoder decisions on every CPU */
++#endif
++#if defined(__clang__)
++#pragma STDC FP_CONTRACT OFF
++#endif
++#include "fz3d.h"
++#if defined(_MSC_VER) && !defined(__clang__)
++/* the kernels use GCC and Clang extensions; with MSVC alone, callers get an error instead */
++size_t fz3d_bound(int e) { return (size_t)e * e * e * 2 + 65536; }
++int fz3d_encode(const uint8_t *s, int e, uint8_t *o, size_t c, size_t *n) {
++    (void)s;
++    (void)e;
++    (void)o;
++    (void)c;
++    (void)n;
++    return -1;
++}
++int fz3d_decode(const uint8_t *i, size_t n, uint8_t *d, int e) {
++    (void)i;
++    (void)n;
++    (void)d;
++    (void)e;
++    return -1;
++}
++const char *fz3d_kernels(void) { return "none"; }
++int fz3d_use_kernels(const char *name) {
++    (void)name;
++    return -1;
++}
++#else
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++#include "fz3d_cdf.h"
++#if defined(__x86_64__) && !defined(FZ3D_NO_SIMD)
++#include <immintrin.h>
++#define FZ_X86 1
++#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(FZ3D_NO_SIMD)
++#include <arm_neon.h>
++#define FZ_NEON 1
++#endif
++#define INLINE static inline __attribute__((always_inline))
++/* fixed by the format */
++enum {
++    FZ_K = 24 /* noise classes */,
++    HP = 8,
++    LHP = 3 /* half phases */,
++    TB = 10 /* table bits */,
++    WS = 2 /* coded weight step 2^-(12-WS) */,
++    RA = 3 /* rows above */,
++    RB = 3 /* previous slice: rows -RB..RB */,
++    RC = 2,
++    PC = 3 /* two slices back: rows, pairs per row */
++};
++/* encoder choices */
++enum { KEEP = 36 /* pairs kept in the main model */, STRIDE = 6 /* the fit reads every STRIDE-th row */ };
++enum {
++    FB = 12,
++    PADX = 8,
++    PADY = 4,
++    NP = 4 * RA + 4 * (2 * RB + 1) + PC * (2 * RC + 1),
++    NT = 2 * NP + 3,
++    NF = NT + 1,
++    NTAB = FZ_K * HP,
++    LOW = 1 << 15,
++    DL = 4
++};
++typedef struct {
++    int e, rp, sp;
++    uint16_t *v;
++    uint8_t *r;
++} plane; /* padded values and residual magnitudes */
++#define AT(p, z, y, x) (((ptrdiff_t)(z) + 2) * (p)->sp + ((ptrdiff_t)(y) + PADY) * (p)->rp + (x) + PADX)
++/* pairs: rows above (3), previous slice (7), two back (5) */
++static void pair_offsets(const plane *p, ptrdiff_t o[NP]) {
++    int n = 0;
++    for (int dy = 1; dy <= RA; dy++)
++        for (int k = 0; k < 4; k++) o[n++] = -(ptrdiff_t)dy * p->rp - 3 + 2 * k;
++    for (int dy = -RB; dy <= RB; dy++)
++        for (int k = 0; k < 4; k++) o[n++] = -(ptrdiff_t)p->sp + dy * p->rp - 3 + 2 * k;
++    for (int dy = -RC; dy <= RC; dy++)
++        for (int k = 0; k < PC; k++) o[n++] = -2 * (ptrdiff_t)p->sp + dy * p->rp - (PC - 1) + 2 * k;
++}
++static int plane_new(plane *p, int e) {
++    p->e = e;
++    p->rp = e + 2 * PADX;
++    p->sp = p->rp * (e + 2 * PADY);
++    size_t n = (size_t)p->sp * (e + 2) + 64;
++    p->v = calloc(n, 2);
++    p->r = calloc(n, 1);
++    return p->v && p->r;
++}
++static void plane_free(plane *p) {
++    free(p->v);
++    free(p->r);
++}
++/* what a row sees outside the chunk; depends only on finished rows */
++static void row_begin(plane *p, int z, int y) {
++    if (y == 0)
++        for (int k = 1; k <= 3; k++)
++            if (z) memcpy(p->v + AT(p, z, -k, -PADX), p->v + AT(p, z - 1, 0, -PADX), 2 * (size_t)p->rp);
++}
++static void row_end(plane *p, int z, int y) {
++    uint16_t *a = p->v + AT(p, z, y, 0);
++    const int e = p->e;
++    for (int k = 1; k <= PADX; k++) a[-k] = a[0], a[e - 1 + k] = a[e - 1];
++    if (y == e - 1)
++        for (int k = 0; k < PADY; k++) memcpy(p->v + AT(p, z, e + k, -PADX), a - PADX, 2 * (size_t)p->rp);
++    if (z == 0)
++        for (int yy = y ? y : -3; yy <= (y == e - 1 ? e + PADY - 1 : y); yy++)
++            memcpy(p->v + AT(p, -1, yy, -PADX), a - PADX, 2 * (size_t)p->rp);
++}
++/* ---- shared kernels ---- */
++typedef struct {
++    int n;
++    ptrdiff_t o[NP];
++    int16_t w[2 * NP];
++} taps; /* the pairs in use */
++static inline int level(int above, int left, int sh) {
++    const int q = (above >> sh) + (left >> sh);
++    return q > 127 ? 127 : q;
++}
++/* prediction (12 fraction bits) -> base value, sign flip, half phase */
++static inline void split(int32_t P, int *base, int *flip, int *h) {
++    int b = (P + 2048) >> FB;
++    b = b < 0 ? 0 : b > 255 ? 255 : b;
++    int f = P - (b << FB);
++    *flip = f < 0;
++    f = f < 0 ? -f : f;
++    f = (f * HP) >> (FB - 1);
++    *h = f > HP - 1 ? HP - 1 : f;
++    *base = b;
++}
++static inline int mag(int32_t P, int v) {
++    int d = (v << FB) - P;
++    d = (d < 0 ? -d : d) >> 9;
++    return d > 255 ? 255 : d;
++}
++/* ---- distributions: shape s, scale index g; sigma = 2^(g/6 - 4) ---- */
++enum { NSH = 8, NG = 60, DW = 96 };
++static const uint32_t inv_frac[6] = {65536, 58386, 52016, 46341, 41285, 36781}; /* 2^(-i/6) */
++static inline uint32_t cdf_at(int s, int g, int32_t q16) {                      /* q16: argument in 1/(4*HP) voxel */
++    const uint64_t inv =
++        ((uint64_t)inv_frac[g % 6] << 4 << 5) >> (g / 6); /* 32 grid steps per unit / sigma, 16-bit fraction */
++    int64_t t = (int64_t)q16 * (int64_t)inv / (4 * HP) + ((int64_t)1024 << 16);
++    if (t <= 0) return 0;
++    if (t >= ((int64_t)2048 << 16)) return 65535;
++    const int i = (int)(t >> 16);
++    const uint32_t f = (uint32_t)(t & 65535);
++    return (uint32_t)(((uint64_t)fz3d_cdf[s][i] * (65536 - f) + (uint64_t)fz3d_cdf[s][i + 1] * f) >> 16);
++}
++/* frequencies of d = -DW..DW (index d+DW); index 2DW+1 is the escape. Sum is 2^TB. */
++static void make_freq(int s, int g, int h, uint16_t *fr) {
++    const int M = 1 << TB;
++    int sum = 1, best = DW;
++    memset(fr, 0, 2 * (2 * DW + 2));
++    fr[2 * DW + 1] = 1;
++    uint32_t a = cdf_at(s, g, (-DW) * 4 * HP - 2 * HP - (2 * h + 1));
++    for (int d = -DW; d <= DW; d++) {
++        const uint32_t b = cdf_at(s, g, d * 4 * HP + 2 * HP - (2 * h + 1));
++        const int f = (int)(((b - a) * (uint32_t)(M - 1) + 32768) >> 16);
++        a = b;
++        fr[d + DW] = (uint16_t)f;
++        sum += f;
++        if (fr[d + DW] > fr[best]) best = d + DW;
++    }
++    fr[best] = (uint16_t)(fr[best] + M - sum);
++}
++static uint8_t expand8[256][8], expand4[16][16]; /* lane i takes the word numbered by the set bits below i */
++/* every table the format can name, built once */
++static uint16_t (*freq_tab)[HP][2 * DW + 2];
++static uint8_t (*freq_span)[HP][2];
++static int tables_init(void) {
++    static int lock;
++    if (__atomic_load_n(&freq_tab, __ATOMIC_ACQUIRE)) return 1;
++    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE));
++    if (!freq_tab) {
++        uint16_t (*t)[HP][2 * DW + 2] = malloc(sizeof(*t) * NSH * NG);
++        freq_span = malloc(sizeof(*freq_span) * NSH * NG);
++        if (t && freq_span) {
++            for (int i = 0; i < NSH * NG; i++)
++                for (int h = 0; h < HP; h++) {
++                    make_freq(i / NG, i % NG, h, t[i][h]);
++                    int a = 0, b = 2 * DW;
++                    while (a < DW && !t[i][h][a]) a++;
++                    while (b > DW && !t[i][h][b]) b--;
++                    freq_span[i][h][0] = (uint8_t)a;
++                    freq_span[i][h][1] = (uint8_t)b;
++                }
++            for (int b = 0; b < 256; b++)
++                for (int i = 0, k = 0; i < 8; i++)
++                    if (b >> i & 1) expand8[b][i] = (uint8_t)k++;
++            for (int b = 0; b < 16; b++)
++                for (int i = 0, k = 0; i < 4; i++) {
++                    expand4[b][4 * i] = expand4[b][4 * i + 1] = expand4[b][4 * i + 2] = expand4[b][4 * i + 3] = 255;
++                    if (b >> i & 1)
++                        expand4[b][4 * i] = (uint8_t)(2 * k), expand4[b][4 * i + 1] = (uint8_t)(2 * k + 1), k++;
++                }
++            __atomic_store_n(&freq_tab, t, __ATOMIC_RELEASE);
++        } else free(t);
++    }
++    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
++    return freq_tab != NULL;
++}
++/* ---- bits ---- */
++typedef struct {
++    uint8_t *p;
++    size_t n;
++    unsigned b;
++} bw;
++static void put(bw *w, unsigned v, int k) {
++    while (k--) {
++        if (!w->b) w->p[w->n++] = 0;
++        w->p[w->n - 1] |= (uint8_t)(((v >> k) & 1) << (7 - w->b));
++        w->b = (w->b + 1) & 7;
++    }
++}
++static void rice(bw *w, unsigned v, int k) {
++    unsigned q = v >> k;
++    if (q > 20) {
++        put(w, (1u << 21) - 1, 21);
++        put(w, v, 20);
++        return;
++    }
++    while (q--) put(w, 1, 1);
++    put(w, 0, 1);
++    put(w, v, k);
++}
++typedef struct {
++    const uint8_t *p;
++    size_t n, i;
++    unsigned b;
++    int bad;
++} br;
++static unsigned get(br *r, int k) {
++    unsigned v = 0;
++    while (k--) {
++        if (r->i >= r->n) {
++            r->bad = 1;
++            return 0;
++        }
++        v = v * 2 + ((r->p[r->i] >> (7 - r->b)) & 1);
++        if (++r->b == 8) r->b = 0, r->i++;
++    }
++    return v;
++}
++static unsigned unrice(br *r, int k) {
++    unsigned q = 0;
++    while (get(r, 1))
++        if (++q == 21) return get(r, 20);
++    return (q << k) | get(r, k);
++}
++typedef struct {
++    uint64_t keep;
++    int16_t w[2][NT + 1];
++    int32_t bias[2];
++    uint8_t sh, th[FZ_K];
++    uint8_t s[FZ_K], g[FZ_K];
++} params;
++static int rice_k(const int16_t *w, int n, uint64_t kp) {
++    double m = 0;
++    int c = 0;
++    for (int i = 0; i < n; i++)
++        if (kp >> (i / 2) & 1) m += abs(w[i] >> WS), c++;
++    if (!c) return 0;
++    m = 2 * m / c;
++    int k = 0;
++    while (k < 12 && (1 << k) < m * .7) k++;
++    return k;
++}
++static void put_group(bw *b, const int16_t *w, int n, uint64_t kp) {
++    int k = rice_k(w, n, kp);
++    put(b, k, 4);
++    for (int i = 0; i < n; i++)
++        if (kp >> (i / 2) & 1) {
++            int v = w[i] >> WS;
++            rice(b, v < 0 ? -2 * v - 1 : 2 * v, k);
++        }
++}
++static void get_group(br *b, int16_t *w, int n, uint64_t kp) {
++    int k = get(b, 4);
++    for (int i = 0; i < n; i++)
++        if (kp >> (i / 2) & 1) {
++            unsigned u = unrice(b, k);
++            int v = (u & 1) ? -(int)((u + 1) / 2) : (int)(u / 2);
++            w[i] = (int16_t)(v * (1 << WS));
++        }
++}
++static const int groups[][2] = {{0, 2},
++                                {2, 4},
++                                {6, 2},
++                                {8, 8 * (RA - 1)},
++                                {8 * RA, 8 * (RB - 1)},
++                                {8 * RA + 8 * (RB - 1), 8},
++                                {8 * RA + 8 * RB, 8},
++                                {8 * RA + 8 * (RB + 1), 8},
++                                {8 * RA + 8 * (RB + 2), 8 * (RB - 1)},
++                                {8 * RA + 8 * (2 * RB + 1), 2 * PC * (2 * RC + 1)},
++                                {2 * NP, 3}};
++static void put_params(bw *b, const params *P) {
++    for (int k = 0; k < NP; k++) put(b, P->keep >> k & 1, 1);
++    for (int z = 0; z < 2; z++) {
++        for (unsigned i = 0; i < sizeof groups / sizeof *groups; i++)
++            if (z || groups[i][0] < 8 * RA || groups[i][0] >= 2 * NP)
++                put_group(b, P->w[z] + groups[i][0], groups[i][1],
++                          z && groups[i][0] < 2 * NP ? P->keep >> (groups[i][0] / 2) : ~0ull);
++        put(b, (unsigned)(P->bias[z] >> 6) & 0xFFFF, 16);
++    }
++    put(b, P->sh, 4);
++    int prev = 0;
++    for (int i = 0; i < FZ_K - 1; i++) {
++        rice(b, P->th[i] - prev, 1);
++        prev = P->th[i];
++    }
++    int pg = 24;
++    for (int i = 0; i < FZ_K; i++) {
++        put(b, P->s[i], 3);
++        int d = P->g[i] - pg;
++        rice(b, d < 0 ? -2 * d - 1 : 2 * d, 1);
++        pg = P->g[i];
++    }
++}
++static int get_params(br *b, params *P) {
++    memset(P, 0, sizeof *P);
++    for (int k = 0; k < NP; k++) P->keep |= (uint64_t)get(b, 1) << k;
++    for (int z = 0; z < 2; z++) {
++        for (unsigned i = 0; i < sizeof groups / sizeof *groups; i++)
++            if (z || groups[i][0] < 8 * RA || groups[i][0] >= 2 * NP)
++                get_group(b, P->w[z] + groups[i][0], groups[i][1],
++                          z && groups[i][0] < 2 * NP ? P->keep >> (groups[i][0] / 2) : ~0ull);
++        P->bias[z] = (int32_t)(int16_t)get(b, 16) * 64;
++    }
++    P->sh = (uint8_t)get(b, 4);
++    int prev = 0;
++    for (int i = 0; i < FZ_K - 1; i++) {
++        prev += (int)unrice(b, 1);
++        if (prev < 0 || prev > 127) return -1;
++        P->th[i] = (uint8_t)prev;
++    }
++    int pg = 24;
++    for (int i = 0; i < FZ_K; i++) {
++        P->s[i] = (uint8_t)get(b, 3);
++        unsigned u = unrice(b, 1);
++        pg += (u & 1) ? -(int)((u + 1) / 2) : (int)(u / 2);
++        if (pg < 0 || pg >= NG) return -1;
++        P->g[i] = (uint8_t)pg;
++    }
++    return b->bad ? -1 : 0;
++}
++static void make_taps(const plane *p, const params *P, taps t[2]) {
++    ptrdiff_t o[NP];
++    pair_offsets(p, o);
++    for (int z = 0; z < 2; z++) {
++        t[z].n = 0;
++        for (int k = 0; k < (z ? NP : 4 * RA); k++)
++            if (!z || P->keep >> k & 1) {
++                const int i = t[z].n++;
++                t[z].o[i] = o[k];
++                t[z].w[2 * i] = P->w[z][2 * k];
++                t[z].w[2 * i + 1] = P->w[z][2 * k + 1];
++            }
++    }
++}
++static void make_lut(const params *P, uint8_t lut[128]) {
++    for (int a = 0, c = 0; a < 128; a++) {
++        while (c < FZ_K - 1 && a > P->th[c]) c++;
++        lut[a] = (uint8_t)c;
++    }
++}
++/* wave t: lanes z = z0.. with y = t - 4z */
++static inline int wave(int t, int e, int *z0) {
++    int a = t - (e - 1);
++    a = a > 0 ? (a + DL - 1) / DL : 0;
++    int b = t / DL;
++    if (b > e - 1) b = e - 1;
++    *z0 = a;
++    return b - a + 1;
++}
++size_t fz3d_bound(int e) { return (size_t)e * e * e * 2 + 65536; }
++enum { SB = 512 };
++static float (*cost_tab)[HP][2 * DW + 2 + 16]; /* [s*NG+g]; sixteen zeros at the end, since rows are read in sixteens */
++static void cost_init(void) {
++    tables_init();
++    static int lock;
++    if (__atomic_load_n(&cost_tab, __ATOMIC_ACQUIRE)) return;
++    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE));
++    if (cost_tab) {
++        __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
++        return;
++    }
++    float (*t)[HP][2 * DW + 2 + 16] = calloc(NSH * NG, sizeof(*t));
++    uint16_t f[2 * DW + 2];
++    if (t)
++        for (int s = 0; s < NSH; s++)
++            for (int g = 0; g < NG; g++)
++                for (int h = 0; h < HP; h++) {
++                    make_freq(s, g, h, f);
++                    for (int d = 0; d < 2 * DW + 2; d++)
++                        t[s * NG + g][h][d] = f[d] ? (float)(TB - log2(f[d])) : (float)(TB + 8);
++                }
++    __atomic_store_n(&cost_tab, t, __ATOMIC_RELEASE);
++    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
++}
++static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
++static uint32_t rd32(const uint8_t *p) {
++    uint32_t v;
++    memcpy(&v, p, 4);
++    return v;
++}
++typedef struct {
++    uint32_t rcp, max;
++    uint16_t bias, cmpl;
++    uint8_t shift, esc;
++} esym; /* division-free rANS step */
++static void esym_init(esym *t, uint32_t c, uint32_t f, int is_esc) {
++    t->max = f << (31 - TB);
++    t->cmpl = (uint16_t)((1u << TB) - f);
++    t->esc = (uint8_t)is_esc;
++    if (f < 2) t->rcp = ~0u, t->shift = 0, t->bias = (uint16_t)(c + (1u << TB) - 1);
++    else {
++        int sh = 0;
++        while (f > (1u << sh)) sh++;
++        t->rcp = (uint32_t)(((1ull << (sh + 31)) + f - 1) / f);
++        t->shift = (uint8_t)(sh - 1);
++        t->bias = (uint16_t)c;
++    }
++}
++typedef struct {
++    int16_t F[(NF + 5) * SB];
++    double G[(NF + 1) * (NF + 1) + 8], A[NF * NF], L[NF * NF], X[NF * NF];
++} fitmem;
++typedef struct {
++    int32_t A[32][128], At[128][32];
++    uint8_t C[32][128], Ct[128][32], Vt[128][32], Rt[128][32];
++} decmem;
++typedef struct {
++    int (*encode)(const uint8_t *, int, uint8_t *, size_t, size_t *);
++    int (*decode)(const uint8_t *, size_t, uint8_t *, int);
++    const char *name;
++} kernels;
++#define CAT2(a, b) a##b
++#define CAT(a, b) CAT2(a, b)
++#define FN(x) CAT(x, ISA)
++#define ISA _base
++#define LEVEL 0
++#include "fz3d_impl.h"
++#ifdef FZ_X86
++#if defined(__clang__)
++#define W512
++#define PUSH(t) _Pragma(STR(clang attribute push(__attribute__((target(t))), apply_to = function)))
++#define POP _Pragma("clang attribute pop")
++#else
++#define W512 ",prefer-vector-width=512"
++#define PUSH(t) _Pragma("GCC push_options") _Pragma(STR(GCC target(t)))
++#define POP _Pragma("GCC pop_options")
++#endif
++#define STR(x) #x
++#define ISA _avx2
++#define LEVEL 2
++PUSH("avx2,bmi,bmi2,popcnt")
++#include "fz3d_impl.h"
++POP
++#define ISA _avx512
++#define LEVEL 3
++    PUSH("avx2,bmi,bmi2,popcnt,avx512f,avx512bw,avx512vl,avx512dq" W512)
++#include "fz3d_impl.h"
++        POP
++#define ISA _avx512vnni
++#define LEVEL 4
++    PUSH("avx2,bmi,bmi2,popcnt,avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx512vbmi" W512)
++#include "fz3d_impl.h"
++        POP
++#endif
++#ifdef FZ_NEON
++#define ISA _neon
++#define LEVEL 1
++#include "fz3d_impl.h"
++#endif
++    static const kernels sets[] = {
++        {encode_base, decode_base, "c"},
++#ifdef FZ_X86
++        {encode_avx2, decode_avx2, "avx2"},
++        {encode_avx512, decode_avx512, "avx512"},
++        {encode_avx512vnni, decode_avx512vnni, "avx512vnni"},
++#endif
++#ifdef FZ_NEON
++        {encode_neon, decode_neon, "neon"},
++#endif
++};
++static int usable(int i) {
++#ifdef FZ_X86
++    __builtin_cpu_init();
++    if (i >= 1 && !(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2") &&
++                    __builtin_cpu_supports("popcnt")))
++        return 0;
++    if (i >= 2 && !(__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
++                    __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq")))
++        return 0;
++    if (i >= 3 && !(__builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512vbmi"))) return 0;
++#endif
++    return i >= 0;
++}
++static int chosen = -1;
++static const kernels *pick(void) {
++    int c = __atomic_load_n(&chosen, __ATOMIC_RELAXED);
++    if (c < 0) {
++        c = (int)(sizeof sets / sizeof *sets) - 1;
++        while (c && !usable(c)) c--;
++        __atomic_store_n(&chosen, c, __ATOMIC_RELAXED);
++    }
++    return &sets[c];
++}
++const char *fz3d_kernels(void) { return pick()->name; }
++int fz3d_use_kernels(const char *name) {
++    if (!name) {
++        __atomic_store_n(&chosen, -1, __ATOMIC_RELAXED);
++        return 0;
++    }
++    for (int i = 0; i < (int)(sizeof sets / sizeof *sets); i++)
++        if (!strcmp(name, sets[i].name) && usable(i)) {
++            __atomic_store_n(&chosen, i, __ATOMIC_RELAXED);
++            return 0;
++        }
++    return -1;
++}
++enum { RAW = 0x80 };
++int fz3d_encode(const uint8_t *src, int edge, uint8_t *out, size_t cap, size_t *size) {
++    if (!src || !out || !size || (edge != 64 && edge != 128) || cap < fz3d_bound(edge)) return -1;
++    const size_t n = (size_t)edge * edge * edge;
++    const int rc = pick()->encode(src, edge, out, cap, size);
++    if (rc) return rc;
++    if (*size > n + 4) {
++        out[0] = 'F';
++        out[1] = 'Z';
++        out[2] = 2;
++        out[3] = (uint8_t)(RAW | (edge == 64 ? 6 : 7));
++        memcpy(out + 4, src, n);
++        *size = n + 4;
++    }
++    return 0;
++}
++int fz3d_decode(const uint8_t *in, size_t size, uint8_t *dst, int edge) {
++    if (!in || !dst || (edge != 64 && edge != 128) || size < 5 || in[0] != 'F' || in[1] != 'Z' || in[2] != 2 ||
++        (in[3] & 0x7f) != (edge == 64 ? 6 : 7))
++        return -1;
++    if (in[3] & RAW) {
++        const size_t n = (size_t)edge * edge * edge;
++        if (size != n + 4) return -1;
++        memcpy(dst, in + 4, n);
++        return 0;
++    }
++    return pick()->decode(in, size, dst, edge);
++}
++#endif /* MSVC */
+diff --git a/vc_reader/third_party/fz3d/fz3d.h b/vc_reader/third_party/fz3d/fz3d.h
+new file mode 100644
+index 0000000..2f00ff4
+--- /dev/null
++++ b/vc_reader/third_party/fz3d/fz3d.h
+@@ -0,0 +1,24 @@
++/* fz3d: lossless compression of uint8 CT chunks of 64^3 or 128^3 voxels.
++ * Made for sharp, low-noise scans; see README.md for where it helps and where it does not. */
++#ifndef FZ3D_H
++#define FZ3D_H
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* Output capacity that always suffices for fz3d_encode. 0 is never returned for edge 64 or 128. */
++size_t fz3d_bound(int edge);
++/* src: edge^3 bytes, z-major. Returns 0 on success. The output is never larger than edge^3 + 4 bytes. */
++int fz3d_encode(const uint8_t *src, int edge, uint8_t *out, size_t cap, size_t *size);
++/* Writes edge^3 bytes to dst. Returns 0 on success; damaged input is refused or decodes to wrong
++ * values, but never reads or writes out of bounds. dst is undefined after a failure. */
++int fz3d_decode(const uint8_t *in, size_t size, uint8_t *dst, int edge);
++/* The instruction set in use: "avx512vnni", "avx512", "avx2", "neon" or "c". All give the same bytes. */
++const char *fz3d_kernels(void);
++/* For tests: use one of the sets above; NULL goes back to the automatic choice. Returns -1 if unavailable. */
++int fz3d_use_kernels(const char *name);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/vc_reader/third_party/fz3d/fz3d_cdf.h b/vc_reader/third_party/fz3d/fz3d_cdf.h
+new file mode 100644
+index 0000000..e17f505
+--- /dev/null
++++ b/vc_reader/third_party/fz3d/fz3d_cdf.h
+@@ -0,0 +1,11 @@
++/* generated by gen_cdf.py */
++static const uint16_t fz3d_cdf[8][2049]={
++{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,3,3,3,4,5,5,6,7,7,8,9,11,12,14,15,17,19,22,24,27,30,34,38,42,47,52,58,65,72,80,88,98,108,120,132,146,161,177,195,215,236,259,284,311,341,372,407,444,485,528,575,626,680,738,801,868,941,1018,1100,1189,1283,1384,1491,1605,1726,1855,1992,2137,2291,2453,2625,2807,2998,3200,3413,3637,3872,4119,4378,4650,4934,5231,5542,5866,6204,6557,6924,7305,7701,8112,8539,8980,9437,9910,10397,10901,11419,11954,12503,13068,13648,14242,14852,15476,16114,16766,17431,18110,18801,19505,20220,20946,21684,22431,23188,23954,24728,25510,26299,27094,27894,28699,29508,30320,31135,31951,32768,33584,34400,35215,36027,36836,37641,38441,39236,40025,40807,41581,42347,43104,43851,44589,45315,46030,46734,47425,48104,48769,49421,50059,50683,51293,51887,52467,53032,53581,54116,54634,55138,55625,56098,56555,56996,57423,57834,58230,58611,58978,59331,59669,59993,60304,60601,60885,61157,61416,61663,61898,62122,62335,62537,62728,62910,63082,63244,63398,63543,63680,63809,63930,64044,64151,64252,64346,64435,64517,64594,64667,64734,64797,64855,64909,64960,65007,65050,65091,65128,65163,65194,65224,65251,65276,65299,65320,65340,65358,65374,65389,65403,65415,65427,65437,65447,65455,65463,65470,65477,65483,65488,65493,65497,65501,65505,65508,65511,65513,65516,65518,65520,65521,65523,65524,65526,65527,65528,65528,65529,65530,65530,65531,65532,65532,65532,65533,65533,65533,65533,65534,65534,65534,65534,65534,65534,65534,65534,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535},
++{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,2,3,3,3,3,4,4,5,5,5,6,7,7,8,9,9,10,11,12,13,14,16,17,19,20,22,24,26,28,31,33,36,39,42,46,50,54,58,63,68,74,80,86,93,100,108,117,126,135,146,157,169,182,196,210,226,243,260,279,300,321,345,369,395,423,453,484,518,553,591,631,674,719,767,817,871,927,987,1051,1118,1188,1263,1341,1424,1512,1604,1701,1803,1910,2023,2142,2266,2397,2534,2677,2828,2986,3151,3324,3504,3693,3890,4096,4311,4535,4768,5012,5265,5528,5802,6087,6383,6690,7009,7339,7681,8036,8403,8783,9175,9580,9999,10431,10877,11336,11809,12295,12796,13310,13839,14381,14938,15509,16093,16691,17303,17929,18568,19220,19885,20563,21253,21956,22670,23395,24131,24878,25634,26400,27174,27956,28745,29541,30342,31147,31956,32768,33579,34388,35193,35994,36790,37579,38361,39135,39901,40657,41404,42140,42865,43579,44282,44972,45650,46315,46967,47606,48232,48844,49442,50026,50597,51154,51696,52225,52739,53240,53726,54199,54658,55104,55536,55955,56360,56752,57132,57499,57854,58196,58526,58845,59152,59448,59733,60007,60270,60523,60767,61000,61224,61439,61645,61842,62031,62211,62384,62549,62707,62858,63001,63138,63269,63393,63512,63625,63732,63834,63931,64023,64111,64194,64272,64347,64417,64484,64548,64608,64664,64718,64768,64816,64861,64904,64944,64982,65017,65051,65082,65112,65140,65166,65190,65214,65235,65256,65275,65292,65309,65325,65339,65353,65366,65378,65389,65400,65409,65418,65427,65435,65442,65449,65455,65461,65467,65472,65477,65481,65485,65489,65493,65496,65499,65502,65504,65507,65509,65511,65513,65515,65516,65518,65519,65521,65522,65523,65524,65525,65526,65526,65527,65528,65528,65529,65530,65530,65530,65531,65531,65532,65532,65532,65532,65533,65533,65533,65533,65533,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535},
++{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,4,4,4,4,5,5,5,5,6,6,6,7,7,8,8,9,9,10,10,11,11,12,13,13,14,15,16,17,18,19,20,21,22,23,25,26,28,29,31,32,34,36,38,40,42,45,47,50,52,55,58,61,65,68,72,76,80,84,89,93,98,103,109,115,121,127,134,140,148,155,163,172,181,190,200,210,221,232,243,256,269,282,296,311,326,343,359,377,396,415,435,457,479,502,526,552,578,606,635,665,696,729,764,799,837,876,917,959,1003,1050,1098,1148,1200,1255,1311,1371,1432,1496,1563,1632,1705,1780,1858,1940,2024,2112,2204,2299,2397,2500,2606,2717,2832,2951,3075,3203,3336,3474,3617,3765,3919,4079,4244,4414,4591,4775,4964,5161,5364,5574,5791,6015,6247,6487,6734,6990,7254,7526,7808,8098,8397,8705,9023,9351,9688,10036,10394,10762,11141,11531,11932,12344,12768,13203,13649,14108,14579,15062,15557,16064,16585,17117,17663,18221,18792,19376,19973,20583,21206,21841,22490,23151,23824,24510,25208,25918,26640,27372,28116,28870,29634,30406,31187,31975,32768,33560,34348,35129,35901,36665,37419,38163,38895,39617,40327,41025,41711,42384,43045,43694,44329,44952,45562,46159,46743,47314,47872,48418,48950,49471,49978,50473,50956,51427,51886,52332,52767,53191,53603,54004,54394,54773,55141,55499,55847,56184,56512,56830,57138,57437,57727,58009,58281,58545,58801,59048,59288,59520,59744,59961,60171,60374,60571,60760,60944,61121,61291,61456,61616,61770,61918,62061,62199,62332,62460,62584,62703,62818,62929,63035,63138,63236,63331,63423,63511,63595,63677,63755,63830,63903,63972,64039,64103,64164,64224,64280,64335,64387,64437,64485,64532,64576,64618,64659,64698,64736,64771,64806,64839,64870,64900,64929,64957,64983,65009,65033,65056,65078,65100,65120,65139,65158,65176,65192,65209,65224,65239,65253,65266,65279,65292,65303,65314,65325,65335,65345,65354,65363,65372,65380,65387,65395,65401,65408,65414,65420,65426,65432,65437,65442,65446,65451,65455,65459,65463,65467,65470,65474,65477,65480,65483,65485,65488,65490,65493,65495,65497,65499,65501,65503,65504,65506,65507,65509,65510,65512,65513,65514,65515,65516,65517,65518,65519,65520,65521,65522,65522,65523,65524,65524,65525,65525,65526,65526,65527,65527,65528,65528,65529,65529,65529,65530,65530,65530,65530,65531,65531,65531,65531,65532,65532,65532,65532,65532,65532,65533,65533,65533,65533,65533,65533,65533,65533,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535},
++{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,4,4,4,4,4,5,5,5,5,6,6,6,7,7,7,8,8,9,9,10,10,11,11,12,13,13,14,15,15,16,17,18,19,20,21,23,24,25,27,28,30,31,33,35,37,39,41,44,46,49,52,55,58,61,65,68,72,77,81,86,91,96,102,108,114,121,128,136,144,152,161,171,181,192,203,215,228,242,256,271,287,305,323,342,363,384,407,432,457,485,514,544,577,611,648,686,727,770,815,864,915,969,1026,1086,1150,1217,1288,1363,1442,1525,1613,1706,1804,1907,2015,2129,2250,2376,2509,2649,2796,2950,3112,3283,3461,3648,3844,4049,4264,4488,4723,4969,5225,5493,5772,6062,6365,6681,7009,7350,7705,8072,8454,8850,9260,9684,10123,10576,11044,11527,12025,12538,13066,13609,14166,14739,15326,15927,16542,17172,17815,18471,19141,19822,20516,21222,21938,22666,23403,24149,24904,25667,26437,27214,27997,28784,29576,30371,31168,31967,32768,33568,34367,35164,35959,36751,37538,38321,39098,39868,40631,41386,42132,42869,43597,44313,45019,45713,46394,47064,47720,48363,48993,49608,50209,50796,51369,51926,52469,52997,53510,54008,54491,54959,55412,55851,56275,56685,57081,57463,57830,58185,58526,58854,59170,59473,59763,60042,60310,60566,60812,61047,61271,61486,61691,61887,62074,62252,62423,62585,62739,62886,63026,63159,63285,63406,63520,63628,63731,63829,63922,64010,64093,64172,64247,64318,64385,64449,64509,64566,64620,64671,64720,64765,64808,64849,64887,64924,64958,64991,65021,65050,65078,65103,65128,65151,65172,65193,65212,65230,65248,65264,65279,65293,65307,65320,65332,65343,65354,65364,65374,65383,65391,65399,65407,65414,65421,65427,65433,65439,65444,65449,65454,65458,65463,65467,65470,65474,65477,65480,65483,65486,65489,65491,65494,65496,65498,65500,65502,65504,65505,65507,65508,65510,65511,65512,65514,65515,65516,65517,65518,65519,65520,65520,65521,65522,65522,65523,65524,65524,65525,65525,65526,65526,65527,65527,65528,65528,65528,65529,65529,65529,65530,65530,65530,65530,65531,65531,65531,65531,65531,65532,65532,65532,65532,65532,65532,65532,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535},
++{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,6,6,6,6,6,6,7,7,7,7,7,8,8,8,8,8,9,9,9,9,10,10,10,11,11,11,12,12,12,13,13,13,14,14,15,15,16,16,17,17,18,18,19,20,20,21,21,22,23,24,24,25,26,27,28,29,30,31,32,33,34,35,36,38,39,40,42,43,45,46,48,50,51,53,55,57,59,61,64,66,68,71,73,76,79,82,85,88,92,95,99,103,107,111,115,120,124,129,134,140,145,151,157,163,170,177,184,192,200,208,216,225,235,245,255,266,277,289,301,314,327,342,356,372,388,405,423,441,461,481,502,525,548,573,598,625,653,683,714,747,781,816,854,893,934,977,1022,1070,1119,1171,1226,1283,1343,1406,1472,1541,1614,1689,1769,1852,1940,2031,2127,2228,2333,2443,2558,2679,2806,2938,3076,3221,3372,3531,3696,3869,4050,4239,4436,4641,4856,5080,5313,5556,5810,6074,6348,6634,6931,7240,7561,7894,8240,8599,8970,9356,9754,10167,10593,11034,11489,11958,12442,12941,13454,13982,14524,15081,15653,16239,16839,17453,18081,18722,19376,20043,20722,21413,22116,22829,23552,24285,25027,25777,26534,27298,28068,28843,29623,30406,31192,31979,32767,33556,34343,35129,35912,36692,37467,38237,39001,39758,40508,41250,41983,42706,43419,44122,44813,45492,46159,46813,47454,48082,48696,49296,49882,50454,51011,51553,52081,52594,53093,53577,54046,54501,54942,55368,55781,56179,56565,56936,57295,57641,57974,58295,58604,58901,59187,59461,59725,59979,60222,60455,60679,60894,61099,61296,61485,61666,61839,62004,62163,62314,62459,62597,62729,62856,62977,63092,63202,63307,63408,63504,63595,63683,63766,63846,63921,63994,64063,64129,64192,64252,64309,64364,64416,64465,64513,64558,64601,64642,64681,64719,64754,64788,64821,64852,64882,64910,64937,64962,64987,65010,65033,65054,65074,65094,65112,65130,65147,65163,65179,65193,65208,65221,65234,65246,65258,65269,65280,65290,65300,65310,65319,65327,65335,65343,65351,65358,65365,65372,65378,65384,65390,65395,65401,65406,65411,65415,65420,65424,65428,65432,65436,65440,65443,65447,65450,65453,65456,65459,65462,65464,65467,65469,65471,65474,65476,65478,65480,65482,65484,65485,65487,65489,65490,65492,65493,65495,65496,65497,65499,65500,65501,65502,65503,65504,65505,65506,65507,65508,65509,65510,65511,65511,65512,65513,65514,65514,65515,65515,65516,65517,65517,65518,65518,65519,65519,65520,65520,65521,65521,65522,65522,65522,65523,65523,65523,65524,65524,65524,65525,65525,65525,65526,65526,65526,65526,65527,65527,65527,65527,65527,65528,65528,65528,65528,65528,65529,65529,65529,65529,65529,65529,65530,65530,65530,65530,65530,65530,65530,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535},
++{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,5,5,5,5,5,5,6,6,6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7,7,7,8,8,8,8,8,8,8,9,9,9,9,9,9,9,10,10,10,10,10,10,11,11,11,11,11,12,12,12,12,12,13,13,13,13,13,14,14,14,14,15,15,15,16,16,16,16,17,17,17,18,18,18,19,19,19,20,20,21,21,21,22,22,23,23,24,24,25,25,26,26,27,27,28,28,29,29,30,31,31,32,33,33,34,35,35,36,37,38,39,39,40,41,42,43,44,45,46,47,48,49,50,51,53,54,55,56,58,59,60,62,63,65,66,68,70,71,73,75,77,79,81,83,85,87,89,91,94,96,98,101,104,106,109,112,115,118,121,124,128,131,134,138,142,146,150,154,158,163,167,172,177,182,187,192,198,204,210,216,222,229,236,243,250,257,265,273,282,290,299,308,318,328,338,349,360,371,383,396,409,422,436,450,465,480,496,513,530,548,566,586,606,627,648,671,694,718,744,770,797,826,855,886,918,952,986,1022,1060,1099,1140,1182,1227,1273,1321,1371,1423,1477,1534,1593,1655,1719,1785,1855,1928,2004,2083,2165,2251,2340,2434,2531,2633,2739,2849,2964,3084,3210,3340,3476,3618,3766,3920,4081,4248,4423,4605,4794,4991,5196,5410,5632,5863,6104,6354,6614,6884,7165,7456,7759,8073,8399,8736,9086,9449,9824,10213,10615,11030,11459,11902,12359,12830,13315,13815,14329,14858,15401,15959,16530,17116,17716,18330,18957,19597,20250,20915,21593,22282,22982,23692,24412,25142,25879,26625,27377,28135,28899,29667,30439,31214,31990,32767,33545,34321,35096,35868,36636,37400,38158,38910,39656,40393,41123,41843,42553,43253,43942,44620,45285,45938,46578,47205,47819,48419,49005,49576,50134,50677,51206,51720,52220,52705,53176,53633,54076,54505,54920,55322,55711,56086,56449,56799,57136,57462,57776,58079,58370,58651,58921,59181,59431,59672,59903,60125,60339,60544,60741,60930,61112,61287,61454,61615,61769,61917,62059,62195,62325,62451,62571,62686,62796,62902,63004,63101,63195,63284,63370,63452,63531,63607,63680,63750,63816,63880,63942,64001,64058,64112,64164,64214,64262,64308,64353,64395,64436,64475,64513,64549,64583,64617,64649,64680,64709,64738,64765,64791,64817,64841,64864,64887,64908,64929,64949,64969,64987,65005,65022,65039,65055,65070,65085,65099,65113,65126,65139,65152,65164,65175,65186,65197,65207,65217,65227,65236,65245,65253,65262,65270,65278,65285,65292,65299,65306,65313,65319,65325,65331,65337,65343,65348,65353,65358,65363,65368,65372,65377,65381,65385,65389,65393,65397,65401,65404,65407,65411,65414,65417,65420,65423,65426,65429,65431,65434,65437,65439,65441,65444,65446,65448,65450,65452,65454,65456,65458,65460,65462,65464,65465,65467,65469,65470,65472,65473,65475,65476,65477,65479,65480,65481,65482,65484,65485,65486,65487,65488,65489,65490,65491,65492,65493,65494,65495,65496,65496,65497,65498,65499,65500,65500,65501,65502,65502,65503,65504,65504,65505,65506,65506,65507,65507,65508,65508,65509,65509,65510,65510,65511,65511,65512,65512,65513,65513,65514,65514,65514,65515,65515,65516,65516,65516,65517,65517,65517,65518,65518,65518,65519,65519,65519,65519,65520,65520,65520,65521,65521,65521,65521,65522,65522,65522,65522,65522,65523,65523,65523,65523,65523,65524,65524,65524,65524,65524,65525,65525,65525,65525,65525,65525,65526,65526,65526,65526,65526,65526,65526,65527,65527,65527,65527,65527,65527,65527,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535},
++{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,9,9,9,9,9,9,9,9,9,9,9,9,9,9,10,10,10,10,10,10,10,10,10,10,10,10,11,11,11,11,11,11,11,11,11,11,11,12,12,12,12,12,12,12,12,12,12,13,13,13,13,13,13,13,13,13,14,14,14,14,14,14,14,14,15,15,15,15,15,15,15,15,16,16,16,16,16,16,16,17,17,17,17,17,17,18,18,18,18,18,18,19,19,19,19,19,19,20,20,20,20,20,21,21,21,21,21,22,22,22,22,22,23,23,23,23,24,24,24,24,24,25,25,25,25,26,26,26,27,27,27,27,28,28,28,29,29,29,29,30,30,30,31,31,31,32,32,32,33,33,33,34,34,34,35,35,36,36,36,37,37,38,38,38,39,39,40,40,41,41,42,42,43,43,44,44,45,45,46,46,47,47,48,48,49,50,50,51,51,52,53,53,54,55,55,56,57,57,58,59,59,60,61,62,63,63,64,65,66,67,68,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,85,86,87,88,89,91,92,93,95,96,97,99,100,102,103,105,106,108,109,111,112,114,116,118,119,121,123,125,127,129,131,133,135,137,139,141,143,146,148,150,153,155,158,160,163,166,168,171,174,177,180,183,186,189,192,196,199,202,206,210,213,217,221,225,229,233,237,241,246,250,255,260,264,269,274,279,285,290,296,301,307,313,319,325,332,338,345,352,359,366,374,381,389,397,405,414,422,431,440,450,459,469,479,490,500,511,522,534,546,558,571,584,597,611,625,639,654,669,685,701,718,735,753,771,790,809,829,849,870,892,915,938,962,986,1012,1038,1065,1093,1122,1152,1182,1214,1247,1281,1316,1352,1389,1428,1468,1509,1552,1596,1642,1689,1738,1788,1841,1895,1951,2009,2070,2132,2197,2264,2333,2405,2480,2557,2637,2720,2807,2896,2989,3085,3185,3289,3396,3508,3624,3744,3869,3998,4133,4272,4417,4568,4724,4886,5055,5230,5412,5600,5796,5999,6210,6429,6656,6892,7137,7391,7654,7927,8210,8503,8807,9122,9448,9786,10135,10497,10871,11257,11657,12069,12495,12934,13387,13854,14335,14830,15339,15862,16400,16951,17517,18096,18690,19296,19917,20550,21195,21853,22523,23204,23896,24598,25309,26029,26757,27492,28233,28980,29732,30488,31246,32006,32768,33529,34289,35047,35803,36555,37302,38043,38778,39506,40226,40937,41639,42331,43012,43682,44340,44985,45618,46239,46845,47439,48018,48584,49135,49673,50196,50705,51200,51681,52148,52601,53040,53466,53878,54278,54664,55038,55400,55749,56087,56413,56728,57032,57325,57608,57881,58144,58398,58643,58879,59106,59325,59536,59739,59935,60123,60305,60480,60649,60811,60967,61118,61263,61402,61537,61666,61791,61911,62027,62139,62246,62350,62450,62546,62639,62728,62815,62898,62978,63055,63130,63202,63271,63338,63403,63465,63526,63584,63640,63694,63747,63797,63846,63893,63939,63983,64026,64067,64107,64146,64183,64219,64254,64288,64321,64353,64383,64413,64442,64470,64497,64523,64549,64573,64597,64620,64643,64665,64686,64706,64726,64745,64764,64782,64800,64817,64834,64850,64866,64881,64896,64910,64924,64938,64951,64964,64977,64989,65001,65013,65024,65035,65045,65056,65066,65076,65085,65095,65104,65113,65121,65130,65138,65146,65154,65161,65169,65176,65183,65190,65197,65203,65210,65216,65222,65228,65234,65239,65245,65250,65256,65261,65266,65271,65275,65280,65285,65289,65294,65298,65302,65306,65310,65314,65318,65322,65325,65329,65333,65336,65339,65343,65346,65349,65352,65355,65358,65361,65364,65367,65369,65372,65375,65377,65380,65382,65385,65387,65389,65392,65394,65396,65398,65400,65402,65404,65406,65408,65410,65412,65414,65416,65417,65419,65421,65423,65424,65426,65427,65429,65430,65432,65433,65435,65436,65438,65439,65440,65442,65443,65444,65446,65447,65448,65449,65450,65452,65453,65454,65455,65456,65457,65458,65459,65460,65461,65462,65463,65464,65465,65466,65467,65467,65468,65469,65470,65471,65472,65472,65473,65474,65475,65476,65476,65477,65478,65478,65479,65480,65480,65481,65482,65482,65483,65484,65484,65485,65485,65486,65487,65487,65488,65488,65489,65489,65490,65490,65491,65491,65492,65492,65493,65493,65494,65494,65495,65495,65496,65496,65497,65497,65497,65498,65498,65499,65499,65499,65500,65500,65501,65501,65501,65502,65502,65502,65503,65503,65503,65504,65504,65504,65505,65505,65505,65506,65506,65506,65506,65507,65507,65507,65508,65508,65508,65508,65509,65509,65509,65510,65510,65510,65510,65511,65511,65511,65511,65511,65512,65512,65512,65512,65513,65513,65513,65513,65513,65514,65514,65514,65514,65514,65515,65515,65515,65515,65515,65516,65516,65516,65516,65516,65516,65517,65517,65517,65517,65517,65517,65518,65518,65518,65518,65518,65518,65519,65519,65519,65519,65519,65519,65519,65520,65520,65520,65520,65520,65520,65520,65520,65521,65521,65521,65521,65521,65521,65521,65521,65522,65522,65522,65522,65522,65522,65522,65522,65522,65523,65523,65523,65523,65523,65523,65523,65523,65523,65523,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65525,65525,65525,65525,65525,65525,65525,65525,65525,65525,65525,65525,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535},
++{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,12,12,12,12,12,12,12,12,12,12,12,12,12,12,13,13,13,13,13,13,13,13,13,13,13,13,13,14,14,14,14,14,14,14,14,14,14,14,14,15,15,15,15,15,15,15,15,15,15,15,16,16,16,16,16,16,16,16,16,16,16,17,17,17,17,17,17,17,17,17,17,17,18,18,18,18,18,18,18,18,18,18,19,19,19,19,19,19,19,19,19,20,20,20,20,20,20,20,20,20,21,21,21,21,21,21,21,21,21,22,22,22,22,22,22,22,22,23,23,23,23,23,23,23,23,24,24,24,24,24,24,24,25,25,25,25,25,25,25,25,26,26,26,26,26,26,26,27,27,27,27,27,27,28,28,28,28,28,28,28,29,29,29,29,29,29,30,30,30,30,30,30,31,31,31,31,31,31,32,32,32,32,32,33,33,33,33,33,33,34,34,34,34,34,35,35,35,35,35,36,36,36,36,36,37,37,37,37,37,38,38,38,38,38,39,39,39,39,40,40,40,40,40,41,41,41,41,42,42,42,42,43,43,43,43,44,44,44,44,45,45,45,45,46,46,46,46,47,47,47,47,48,48,48,49,49,49,49,50,50,50,51,51,51,52,52,52,52,53,53,53,54,54,54,55,55,55,56,56,56,57,57,57,58,58,58,59,59,59,60,60,61,61,61,62,62,62,63,63,64,64,64,65,65,66,66,66,67,67,68,68,68,69,69,70,70,71,71,71,72,72,73,73,74,74,75,75,76,76,77,77,78,78,79,79,80,80,81,81,82,82,83,83,84,84,85,86,86,87,87,88,88,89,90,90,91,91,92,93,93,94,94,95,96,96,97,98,98,99,100,100,101,102,103,103,104,105,105,106,107,108,108,109,110,111,111,112,113,114,115,115,116,117,118,119,120,121,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,150,151,152,153,154,156,157,158,159,160,162,163,164,166,167,168,170,171,172,174,175,177,178,180,181,182,184,186,187,189,190,192,193,195,197,198,200,202,203,205,207,209,211,212,214,216,218,220,222,224,226,228,230,232,234,236,238,240,242,245,247,249,251,254,256,258,261,263,266,268,271,273,276,279,281,284,287,289,292,295,298,301,304,307,310,313,316,319,322,326,329,332,336,339,343,346,350,353,357,361,365,368,372,376,380,384,388,393,397,401,406,410,414,419,424,428,433,438,443,448,453,458,464,469,474,480,485,491,497,503,509,515,521,527,533,540,546,553,560,567,574,581,588,596,603,611,619,627,635,643,651,660,668,677,686,695,705,714,724,733,744,754,764,775,785,796,808,819,831,843,855,867,880,893,906,919,933,947,961,975,990,1005,1021,1036,1052,1069,1086,1103,1120,1138,1156,1175,1194,1214,1234,1254,1275,1296,1318,1341,1364,1387,1411,1435,1461,1486,1513,1540,1567,1596,1625,1654,1685,1716,1748,1781,1814,1849,1884,1921,1958,1996,2036,2076,2117,2160,2204,2249,2295,2342,2391,2441,2492,2545,2600,2656,2714,2773,2834,2897,2961,3028,3097,3167,3240,3315,3393,3473,3555,3640,3727,3817,3910,4006,4105,4208,4313,4423,4535,4651,4772,4896,5024,5157,5294,5436,5582,5733,5890,6052,6220,6393,6572,6758,6950,7149,7354,7567,7787,8015,8251,8495,8747,9009,9279,9559,9848,10147,10457,10777,11108,11450,11804,12169,12546,12936,13338,13753,14181,14622,15076,15544,16026,16521,17030,17553,18090,18641,19206,19784,20375,20980,21598,22228,22870,23524,24188,24864,25549,26243,26946,27657,28374,29097,29825,30557,31292,32029,32768,33506,34243,34978,35710,36438,37161,37878,38589,39292,39986,40671,41347,42011,42665,43307,43937,44555,45160,45751,46329,46894,47445,47982,48505,49014,49509,49991,50459,50913,51354,51782,52197,52599,52989,53366,53731,54085,54427,54758,55078,55388,55687,55976,56256,56526,56788,57040,57284,57520,57748,57968,58181,58386,58585,58777,58963,59142,59315,59483,59645,59802,59953,60099,60241,60378,60511,60639,60763,60884,61000,61112,61222,61327,61430,61529,61625,61718,61808,61895,61980,62062,62142,62220,62295,62368,62438,62507,62574,62638,62701,62762,62821,62879,62935,62990,63043,63094,63144,63193,63240,63286,63331,63375,63418,63459,63499,63539,63577,63614,63651,63686,63721,63754,63787,63819,63850,63881,63910,63939,63968,63995,64022,64049,64074,64100,64124,64148,64171,64194,64217,64239,64260,64281,64301,64321,64341,64360,64379,64397,64415,64432,64449,64466,64483,64499,64514,64530,64545,64560,64574,64588,64602,64616,64629,64642,64655,64668,64680,64692,64704,64716,64727,64739,64750,64760,64771,64781,64791,64802,64811,64821,64830,64840,64849,64858,64867,64875,64884,64892,64900,64908,64916,64924,64932,64939,64947,64954,64961,64968,64975,64982,64989,64995,65002,65008,65014,65020,65026,65032,65038,65044,65050,65055,65061,65066,65071,65077,65082,65087,65092,65097,65102,65107,65111,65116,65121,65125,65129,65134,65138,65142,65147,65151,65155,65159,65163,65167,65170,65174,65178,65182,65185,65189,65192,65196,65199,65203,65206,65209,65213,65216,65219,65222,65225,65228,65231,65234,65237,65240,65243,65246,65248,65251,65254,65256,65259,65262,65264,65267,65269,65272,65274,65277,65279,65281,65284,65286,65288,65290,65293,65295,65297,65299,65301,65303,65305,65307,65309,65311,65313,65315,65317,65319,65321,65323,65324,65326,65328,65330,65332,65333,65335,65337,65338,65340,65342,65343,65345,65346,65348,65349,65351,65353,65354,65355,65357,65358,65360,65361,65363,65364,65365,65367,65368,65369,65371,65372,65373,65375,65376,65377,65378,65379,65381,65382,65383,65384,65385,65387,65388,65389,65390,65391,65392,65393,65394,65395,65396,65397,65398,65399,65400,65401,65402,65403,65404,65405,65406,65407,65408,65409,65410,65411,65412,65413,65414,65414,65415,65416,65417,65418,65419,65420,65420,65421,65422,65423,65424,65424,65425,65426,65427,65427,65428,65429,65430,65430,65431,65432,65432,65433,65434,65435,65435,65436,65437,65437,65438,65439,65439,65440,65441,65441,65442,65442,65443,65444,65444,65445,65445,65446,65447,65447,65448,65448,65449,65449,65450,65451,65451,65452,65452,65453,65453,65454,65454,65455,65455,65456,65456,65457,65457,65458,65458,65459,65459,65460,65460,65461,65461,65462,65462,65463,65463,65464,65464,65464,65465,65465,65466,65466,65467,65467,65467,65468,65468,65469,65469,65469,65470,65470,65471,65471,65471,65472,65472,65473,65473,65473,65474,65474,65474,65475,65475,65476,65476,65476,65477,65477,65477,65478,65478,65478,65479,65479,65479,65480,65480,65480,65481,65481,65481,65482,65482,65482,65483,65483,65483,65483,65484,65484,65484,65485,65485,65485,65486,65486,65486,65486,65487,65487,65487,65488,65488,65488,65488,65489,65489,65489,65489,65490,65490,65490,65490,65491,65491,65491,65491,65492,65492,65492,65492,65493,65493,65493,65493,65494,65494,65494,65494,65495,65495,65495,65495,65495,65496,65496,65496,65496,65497,65497,65497,65497,65497,65498,65498,65498,65498,65498,65499,65499,65499,65499,65499,65500,65500,65500,65500,65500,65501,65501,65501,65501,65501,65502,65502,65502,65502,65502,65502,65503,65503,65503,65503,65503,65504,65504,65504,65504,65504,65504,65505,65505,65505,65505,65505,65505,65506,65506,65506,65506,65506,65506,65507,65507,65507,65507,65507,65507,65507,65508,65508,65508,65508,65508,65508,65509,65509,65509,65509,65509,65509,65509,65510,65510,65510,65510,65510,65510,65510,65510,65511,65511,65511,65511,65511,65511,65511,65512,65512,65512,65512,65512,65512,65512,65512,65513,65513,65513,65513,65513,65513,65513,65513,65514,65514,65514,65514,65514,65514,65514,65514,65514,65515,65515,65515,65515,65515,65515,65515,65515,65515,65516,65516,65516,65516,65516,65516,65516,65516,65516,65517,65517,65517,65517,65517,65517,65517,65517,65517,65517,65518,65518,65518,65518,65518,65518,65518,65518,65518,65518,65518,65519,65519,65519,65519,65519,65519,65519,65519,65519,65519,65519,65520,65520,65520,65520,65520,65520,65520,65520,65520,65520,65520,65521,65521,65521,65521,65521,65521,65521,65521,65521,65521,65521,65521,65522,65522,65522,65522,65522,65522,65522,65522,65522,65522,65522,65522,65522,65523,65523,65523,65523,65523,65523,65523,65523,65523,65523,65523,65523,65523,65523,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65525,65525,65525,65525,65525,65525,65525,65525,65525,65525,65525,65525,65525,65525,65525,65525,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65526,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65527,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65528,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65529,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65530,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65531,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65532,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65533,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65534,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535,65535},
++};
+diff --git a/vc_reader/third_party/fz3d/fz3d_impl.h b/vc_reader/third_party/fz3d/fz3d_impl.h
+new file mode 100644
+index 0000000..6967aed
+--- /dev/null
++++ b/vc_reader/third_party/fz3d/fz3d_impl.h
+@@ -0,0 +1,1315 @@
++/* fz3d kernels, included by fz3d.c once per instruction set. LEVEL: 0 plain C, 1 NEON, 2 AVX2, 3 AVX-512, 4 AVX-512
++ * with VNNI and VBMI. */
++#define dot FN(dot)
++#define solve FN(solve)
++#define row_pred FN(row_pred)
++#define row_act FN(row_act)
++#define gram_block FN(gram_block)
++#define fit FN(fit)
++#define predict_all FN(predict_all)
++#define load16 FN(load16)
++#define encode FN(encode)
++#define decode FN(decode)
++#define vd8 FN(vd8)
++#define vf16 FN(vf16)
++#define V FN(V)
++#define Vcount FN(Vcount)
++#define B16 FN(B16)
++#define Vld32 FN(Vld32)
++#define Vst32 FN(Vst32)
++#define Vld8 FN(Vld8)
++#define Vst8 FN(Vst8)
++#define Vmask FN(Vmask)
++#define Vmac3 FN(Vmac3)
++#define Vlookup FN(Vlookup)
++#define Vexpand FN(Vexpand)
++#define Vtranspose FN(Vtranspose)
++#define Btranspose FN(Btranspose)
++/* vectors of VW 32-bit lanes for the decoder's inner loop (AVX2 and NEON; AVX-512 has its own loop) */
++#if LEVEL == 2
++#define VW 8
++typedef __m256i V;
++typedef __m128i Vcount;
++typedef __m128i B16;
++INLINE V Vld32(const void *p) { return _mm256_loadu_si256((const __m256i *)p); }
++INLINE void Vst32(void *p, V v) { _mm256_storeu_si256((__m256i *)p, v); }
++INLINE V Vld8(const uint8_t *p) { return _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)p)); }
++INLINE void Vst8(uint8_t *p, V v) {
++    const __m128i a = _mm_packus_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
++    _mm_storel_epi64((__m128i *)p, _mm_packus_epi16(a, a));
++}
++#define Vset(a) _mm256_set1_epi32((int)(a))
++#define Vadd _mm256_add_epi32
++#define Vsub _mm256_sub_epi32
++#define Vmul _mm256_mullo_epi32
++#define Vand _mm256_and_si256
++#define Vor _mm256_or_si256
++#define Vxor _mm256_xor_si256
++#define Vmin _mm256_min_epi32
++#define Vmax _mm256_max_epi32
++#define Vabs _mm256_abs_epi32
++#define Vgt _mm256_cmpgt_epi32
++#define Vsll _mm256_slli_epi32
++#define Vsrl _mm256_srli_epi32
++#define Vsra _mm256_srai_epi32
++#define Vcnt _mm_cvtsi32_si128
++#define Vsrlv _mm256_srl_epi32
++#define Vsel(m, a, b) _mm256_blendv_epi8(b, a, m)
++#define Vbits(m) ((unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(m)))
++INLINE V Vmask(uint32_t b) {
++    const V k = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
++    return _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32((int)b), k), k);
++}
++/* values are 0..255 and weights 16-bit, so 16-bit multiplies do */
++INLINE V Vmac3(V a, V wa, V b, V wb, V c, V wc) {
++    return _mm256_add_epi32(_mm256_madd_epi16(_mm256_or_si256(a, _mm256_slli_epi32(b, 16)),
++                                              _mm256_blend_epi16(wa, _mm256_slli_epi32(wb, 16), 0xAA)),
++                            _mm256_madd_epi16(c, wc));
++}
++INLINE V Vlookup(const uint32_t *T, const uint32_t *L, V l, V rest) {
++    uint64_t a[4], b[4];
++    _mm256_storeu_si256((__m256i *)a, l);
++    _mm256_storeu_si256((__m256i *)b, rest);
++    __m128i r[2];
++    for (int i = 0; i < 2; i++)
++        r[i] = _mm_unpacklo_epi64(
++            _mm_insert_epi32(_mm_cvtsi32_si128((int)T[L[(uint32_t)a[2 * i]] + (uint32_t)b[2 * i]]),
++                             (int)T[L[a[2 * i] >> 32] + (b[2 * i] >> 32)], 1),
++            _mm_insert_epi32(_mm_cvtsi32_si128((int)T[L[(uint32_t)a[2 * i + 1]] + (uint32_t)b[2 * i + 1]]),
++                             (int)T[L[a[2 * i + 1] >> 32] + (b[2 * i + 1] >> 32)], 1));
++    return _mm256_inserti128_si256(_mm256_castsi128_si256(r[0]), r[1], 1);
++}
++/* the next words, one for each set lane in order */
++INLINE V Vexpand(const uint8_t *w, unsigned bits) {
++    return _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)w)),
++                                       _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)expand8[bits])));
++}
++INLINE void Vtranspose(V a[8]) {
++    V u[8];
++    for (int i = 0; i < 8; i += 2)
++        u[i] = _mm256_unpacklo_epi32(a[i], a[i + 1]), u[i + 1] = _mm256_unpackhi_epi32(a[i], a[i + 1]);
++    for (int i = 0; i < 8; i += 4)
++        a[i] = _mm256_unpacklo_epi64(u[i], u[i + 2]), a[i + 1] = _mm256_unpackhi_epi64(u[i], u[i + 2]),
++        a[i + 2] = _mm256_unpacklo_epi64(u[i + 1], u[i + 3]), a[i + 3] = _mm256_unpackhi_epi64(u[i + 1], u[i + 3]);
++    for (int i = 0; i < 4; i++)
++        u[i] = _mm256_permute2x128_si256(a[i], a[i + 4], 0x20),
++        u[i + 4] = _mm256_permute2x128_si256(a[i], a[i + 4], 0x31);
++    for (int i = 0; i < 8; i++) a[i] = u[i];
++}
++#define Bld(p) _mm_loadu_si128((const __m128i *)(p))
++#define Bst(p, v) _mm_storeu_si128((__m128i *)(p), v)
++#define Bst16(p, v) _mm256_storeu_si256((__m256i *)(p), _mm256_cvtepu8_epi16(v))
++#define Blo _mm_unpacklo_epi8
++#define Bhi _mm_unpackhi_epi8
++#elif LEVEL == 1
++#define VW 4
++typedef int32x4_t V;
++typedef int32x4_t Vcount;
++typedef uint8x16_t B16;
++INLINE V Vld32(const void *p) { return vreinterpretq_s32_u8(vld1q_u8((const uint8_t *)p)); }
++INLINE void Vst32(void *p, V v) { vst1q_u8((uint8_t *)p, vreinterpretq_u8_s32(v)); }
++INLINE V Vld8(const uint8_t *p) {
++    uint32_t u;
++    memcpy(&u, p, 4);
++    return vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(u)))));
++}
++INLINE void Vst8(uint8_t *p, V v) {
++    const uint16x4_t a = vmovn_u32(vreinterpretq_u32_s32(v));
++    const uint32_t u = vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(a, a))), 0);
++    memcpy(p, &u, 4);
++}
++#define Vset(a) vdupq_n_s32((int32_t)(a))
++#define Vadd vaddq_s32
++#define Vsub vsubq_s32
++#define Vmul vmulq_s32
++#define Vand vandq_s32
++#define Vor vorrq_s32
++#define Vxor veorq_s32
++#define Vmin vminq_s32
++#define Vmax vmaxq_s32
++#define Vabs vabsq_s32
++#define Vgt(a, b) vreinterpretq_s32_u32(vcgtq_s32(a, b))
++#define Vsll(a, n) vshlq_n_s32(a, n)
++#define Vsrl(a, n) vreinterpretq_s32_u32(vshrq_n_u32(vreinterpretq_u32_s32(a), n))
++#define Vsra(a, n) vshrq_n_s32(a, n)
++#define Vcnt(n) vdupq_n_s32(-(int32_t)(n))
++#define Vsrlv(a, c) vshlq_s32(a, c) /* a is never negative here */
++#define Vsel(m, a, b) vbslq_s32(vreinterpretq_u32_s32(m), a, b)
++INLINE unsigned Vbits(V m) {
++    static const uint32_t k[4] = {1, 2, 4, 8};
++    return vaddvq_u32(vandq_u32(vreinterpretq_u32_s32(m), vld1q_u32(k)));
++}
++INLINE V Vmask(uint32_t b) {
++    static const uint32_t k[4] = {1, 2, 4, 8};
++    return vreinterpretq_s32_u32(vtstq_u32(vdupq_n_u32(b), vld1q_u32(k)));
++}
++INLINE V Vmac3(V a, V wa, V b, V wb, V c, V wc) { return vmlaq_s32(vmlaq_s32(vmulq_s32(a, wa), b, wb), c, wc); }
++INLINE V Vlookup(const uint32_t *T, const uint32_t *L, V l, V rest) {
++    const uint64x2_t a = vreinterpretq_u64_s32(l), b = vreinterpretq_u64_s32(rest);
++    const uint64_t a0 = vgetq_lane_u64(a, 0), a1 = vgetq_lane_u64(a, 1), b0 = vgetq_lane_u64(b, 0),
++                   b1 = vgetq_lane_u64(b, 1);
++    uint32x4_t r = vld1q_dup_u32(&T[L[(uint32_t)a0] + (uint32_t)b0]);
++    r = vld1q_lane_u32(&T[L[a0 >> 32] + (b0 >> 32)], r, 1);
++    r = vld1q_lane_u32(&T[L[(uint32_t)a1] + (uint32_t)b1], r, 2);
++    r = vld1q_lane_u32(&T[L[a1 >> 32] + (b1 >> 32)], r, 3);
++    return vreinterpretq_s32_u32(r);
++}
++INLINE V Vexpand(const uint8_t *w, unsigned bits) {
++    return vreinterpretq_s32_u8(vqtbl1q_u8(vcombine_u8(vld1_u8(w), vdup_n_u8(0)), vld1q_u8(expand4[bits])));
++}
++INLINE void Vtranspose(V a[4]) {
++    const int32x4x2_t p = vtrnq_s32(a[0], a[1]), q = vtrnq_s32(a[2], a[3]);
++    a[0] = vcombine_s32(vget_low_s32(p.val[0]), vget_low_s32(q.val[0]));
++    a[1] = vcombine_s32(vget_low_s32(p.val[1]), vget_low_s32(q.val[1]));
++    a[2] = vcombine_s32(vget_high_s32(p.val[0]), vget_high_s32(q.val[0]));
++    a[3] = vcombine_s32(vget_high_s32(p.val[1]), vget_high_s32(q.val[1]));
++}
++#define Bld(p) vld1q_u8((const uint8_t *)(p))
++#define Bst(p, v) vst1q_u8((uint8_t *)(p), v)
++#define Bst16(p, v) (vst1q_u16((p), vmovl_u8(vget_low_u8(v))), vst1q_u16((p) + 8, vmovl_high_u8(v)))
++#define Blo vzip1q_u8
++#define Bhi vzip2q_u8
++#endif
++#if LEVEL == 1 || LEVEL == 2
++INLINE void Btranspose(B16 c[16]) {
++    for (int r = 0; r < 4; r++) {
++        B16 d[16];
++        for (int i = 0; i < 8; i++) d[2 * i] = Blo(c[i], c[i + 8]), d[2 * i + 1] = Bhi(c[i], c[i + 8]);
++        for (int i = 0; i < 16; i++) c[i] = d[i];
++    }
++}
++#endif
++#if LEVEL == 4
++#define MADD(s, a, b) _mm512_dpwssd_epi32(s, a, b)
++#elif LEVEL == 3
++#define MADD(s, a, b) _mm512_add_epi32(s, _mm512_madd_epi16(a, b))
++#endif
++static void row_pred(const plane *p, int z, int y, const taps *tp, int32_t bias, int32_t *restrict A) {
++    const uint16_t *v = p->v + AT(p, z, y, 0);
++    const int e = p->e, np = tp->n;
++    const int16_t *w = tp->w;
++    const ptrdiff_t *o = tp->o;
++#if LEVEL >= 3
++    {
++        __m512i lo[4], hi[4];
++        const int nb = e / 32;
++        for (int b0 = 0; b0 < nb; b0 += 2) {
++            __m512i s[4];
++            for (int i = 0; i < 4; i++) s[i] = _mm512_set1_epi32(bias);
++            const uint16_t *q = v + 32 * b0;
++            for (int k = 0; k < np; k++) {
++                int32_t ww;
++                memcpy(&ww, w + 2 * k, 4);
++                const __m512i W = _mm512_set1_epi32(ww);
++                const uint16_t *u = q + o[k];
++                s[0] = MADD(s[0], W, _mm512_loadu_si512(u));
++                s[1] = MADD(s[1], W, _mm512_loadu_si512(u + 1));
++                s[2] = MADD(s[2], W, _mm512_loadu_si512(u + 32));
++                s[3] = MADD(s[3], W, _mm512_loadu_si512(u + 33));
++            }
++            lo[0] = _mm512_unpacklo_epi32(s[0], s[1]);
++            hi[0] = _mm512_unpackhi_epi32(s[0], s[1]);
++            lo[1] = _mm512_unpacklo_epi32(s[2], s[3]);
++            hi[1] = _mm512_unpackhi_epi32(s[2], s[3]);
++            const __m512i i0 = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11),
++                          i1 = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
++            for (int h = 0; h < 2; h++) {
++                _mm512_storeu_si512(A + 32 * (b0 + h), _mm512_permutex2var_epi64(lo[h], i0, hi[h]));
++                _mm512_storeu_si512(A + 32 * (b0 + h) + 16, _mm512_permutex2var_epi64(lo[h], i1, hi[h]));
++            }
++        }
++    }
++#elif LEVEL == 2
++    for (int b = 0; b < e; b += 32) {
++        const uint16_t *q = v + b;
++        __m256i s0 = _mm256_set1_epi32(bias), s1 = s0, s2 = s0,
++                s3 = s0; /* s0, s1: even and odd x of the first sixteen */
++        for (int k = 0; k < np; k++) {
++            int32_t ww;
++            memcpy(&ww, w + 2 * k, 4);
++            const __m256i W = _mm256_set1_epi32(ww);
++            const uint16_t *u = q + o[k];
++            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(W, _mm256_loadu_si256((const __m256i *)u)));
++            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(W, _mm256_loadu_si256((const __m256i *)(u + 1))));
++            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(W, _mm256_loadu_si256((const __m256i *)(u + 16))));
++            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(W, _mm256_loadu_si256((const __m256i *)(u + 17))));
++        }
++        const __m256i l0 = _mm256_unpacklo_epi32(s0, s1), h0 = _mm256_unpackhi_epi32(s0, s1),
++                      l1 = _mm256_unpacklo_epi32(s2, s3), h1 = _mm256_unpackhi_epi32(s2, s3);
++        _mm256_storeu_si256((__m256i *)(A + b), _mm256_permute2x128_si256(l0, h0, 0x20));
++        _mm256_storeu_si256((__m256i *)(A + b + 8), _mm256_permute2x128_si256(l0, h0, 0x31));
++        _mm256_storeu_si256((__m256i *)(A + b + 16), _mm256_permute2x128_si256(l1, h1, 0x20));
++        _mm256_storeu_si256((__m256i *)(A + b + 24), _mm256_permute2x128_si256(l1, h1, 0x31));
++    }
++#elif LEVEL == 1
++    for (int b = 0; b < e; b += 32) {
++        const int16_t *q = (const int16_t *)(v + b);
++        int32x4_t s[8];
++        for (int i = 0; i < 8; i++) s[i] = vdupq_n_s32(bias);
++        for (int k = 0; k < np; k++) {
++            const int16x4_t W = vreinterpret_s16_s32(vld1_dup_s32((const int32_t *)(const void *)(w + 2 * k)));
++            const int16_t *u = q + o[k];
++            for (int i = 0; i < 4; i++) {
++                const int16x8_t a = vld1q_s16(u + 8 * i), c = vld1q_s16(u + 8 * i + 1);
++                s[2 * i] = vmlal_lane_s16(vmlal_lane_s16(s[2 * i], vget_low_s16(a), W, 0), vget_low_s16(c), W, 1);
++                s[2 * i + 1] = vmlal_high_lane_s16(vmlal_high_lane_s16(s[2 * i + 1], a, W, 0), c, W, 1);
++            }
++        }
++        for (int i = 0; i < 8; i++) vst1q_s32(A + b + 4 * i, s[i]);
++    }
++#else
++    for (int x = 0; x < e; x++) {
++        int32_t s = bias;
++        for (int k = 0; k < np; k++) s += w[2 * k] * v[x + o[k]] + w[2 * k + 1] * v[x + o[k] + 1];
++        A[x] = s;
++    }
++#endif
++}
++/* noise level around a voxel, from finished rows; the coder adds the two voxels to the left */
++static void row_act(const plane *p, int z, int y, uint16_t *restrict a) {
++    const uint8_t *r = p->r + AT(p, z, y, 0);
++    const ptrdiff_t Y = p->rp, Z = p->sp;
++    const int e = p->e;
++    for (int x = 0; x < e; x++)
++        a[x] = 2 * r[x - Y] + 2 * r[x - Z] + r[x - Y - 1] + r[x - Y + 1] + r[x - Z - 1] + r[x - Z + 1] + r[x - Z - Y] +
++               r[x - Z + Y] + r[x - 2 * Y] + r[x - 2 * Z];
++}
++/* sums in a fixed order of eight lanes, so every instruction set gives the same bits */
++typedef double vd8 __attribute__((vector_size(64)));
++typedef float vf16 __attribute__((vector_size(64)));
++INLINE double dot(const double *a, const double *b, int n) {
++    vd8 s = {0};
++    int i = 0;
++    for (; i + 8 <= n; i += 8) {
++        vd8 x, y;
++        memcpy(&x, a + i, 64);
++        memcpy(&y, b + i, 64);
++        s += x * y;
++    }
++    double t = ((s[0] + s[4]) + (s[1] + s[5])) + ((s[2] + s[6]) + (s[3] + s[7]));
++    for (; i < n; i++) t += a[i] * b[i];
++    return t;
++}
++/* Cholesky: A (lower triangle) becomes L, B the solution */
++static void solve(double *restrict A, double *restrict B, int n) {
++    for (int j = 0; j < n; j++) {
++        double *J = A + (size_t)j * n;
++        double d = J[j] * (1 + 1e-7) + 1e-3 - dot(J, J, j);
++        if (d < 1e-9) d = 1e-9;
++        d = sqrt(d);
++        J[j] = d;
++        const double q = 1 / d;
++        for (int i = j + 1; i < n; i++) {
++            double *I = A + (size_t)i * n;
++            I[j] = (I[j] - dot(I, J, j)) * q;
++        }
++    }
++    for (int i = 0; i < n; i++) B[i] = (B[i] - dot(A + (size_t)i * n, B, i)) / A[(size_t)i * n + i];
++    for (int i = n - 1; i >= 0; i--) {
++        const double *I = A + (size_t)i * n;
++        const double b = B[i] /= I[i];
++        for (int k = 0; k < i; k++) B[k] -= I[k] * b;
++    }
++}
++/* G[a][b] = sum over the block of F[a]*F[b], b <= a. |F| <= 4095, so 32-bit lanes cannot overflow. */
++static void gram_block(const int16_t *F, int n, double *G) {
++#if LEVEL >= 3
++    {
++        for (int a = 0; a <= n; a++) {
++            const int16_t *fa = F + (size_t)a * SB;
++            double *g = G + (size_t)a * (n + 1);
++            for (int b = 0; b <= a; b += 4) {
++                const int16_t *f = F + (size_t)b * SB;
++                __m512i s0 = _mm512_setzero_si512(), s1 = s0, s2 = s0, s3 = s0;
++                for (int j = 0; j < SB; j += 32) {
++                    const __m512i v = _mm512_loadu_si512(fa + j);
++                    s0 = MADD(s0, v, _mm512_loadu_si512(f + j));
++                    s1 = MADD(s1, v, _mm512_loadu_si512(f + SB + j));
++                    s2 = MADD(s2, v, _mm512_loadu_si512(f + 2 * SB + j));
++                    s3 = MADD(s3, v, _mm512_loadu_si512(f + 3 * SB + j));
++                }
++                /* widen before the horizontal sums */
++                const __m512i t0 = _mm512_add_epi32(_mm512_unpacklo_epi32(s0, s1), _mm512_unpackhi_epi32(s0, s1)),
++                              t1 = _mm512_add_epi32(_mm512_unpacklo_epi32(s2, s3), _mm512_unpackhi_epi32(s2, s3));
++                const __m512i u = _mm512_add_epi32(_mm512_unpacklo_epi64(t0, t1),
++                                                   _mm512_unpackhi_epi64(t0, t1)); /* four lanes of (s0 s1 s2 s3) */
++                const __m512i w0 = _mm512_cvtepi32_epi64(_mm512_castsi512_si256(u)),
++                              w1 = _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(u, 1)), w = _mm512_add_epi64(w0, w1);
++                const __m256i l = _mm256_add_epi64(_mm512_castsi512_si256(w), _mm512_extracti64x4_epi64(w, 1));
++                _mm256_storeu_pd(g + b, _mm256_add_pd(_mm256_loadu_pd(g + b), _mm256_cvtepi64_pd(l)));
++            }
++        }
++    }
++#elif LEVEL == 2
++    for (int a = 0; a <= n; a++) {
++        const int16_t *fa = F + (size_t)a * SB;
++        double *g = G + (size_t)a * (n + 1);
++        for (int b = 0; b <= a; b += 4) {
++            const int16_t *f = F + (size_t)b * SB;
++            __m256i s0 = _mm256_setzero_si256(), s1 = s0, s2 = s0, s3 = s0;
++            for (int j = 0; j < SB; j += 16) {
++                const __m256i v = _mm256_load_si256((const __m256i *)(fa + j));
++                s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(v, _mm256_load_si256((const __m256i *)(f + j))));
++                s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(v, _mm256_load_si256((const __m256i *)(f + SB + j))));
++                s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(v, _mm256_load_si256((const __m256i *)(f + 2 * SB + j))));
++                s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(v, _mm256_load_si256((const __m256i *)(f + 3 * SB + j))));
++            }
++            /* halve before adding pairs: the lanes hold up to 2^30 */
++            const __m256i x[4] = {s0, s1, s2, s3};
++            for (int k = 0; k < 4; k++) {
++                int32_t t[8];
++                _mm256_storeu_si256((__m256i *)t, x[k]);
++                int64_t s = 0;
++                for (int i = 0; i < 8; i++) s += t[i];
++                g[b + k] += (double)s;
++            }
++        }
++    }
++#elif LEVEL == 1
++    for (int a = 0; a <= n; a++) {
++        const int16_t *fa = F + (size_t)a * SB;
++        double *g = G + (size_t)a * (n + 1);
++        for (int b = 0; b <= a; b++) {
++            const int16_t *f = F + (size_t)b * SB;
++            int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0, s3 = s0;
++            for (int j = 0; j < SB; j += 16) {
++                const int16x8_t x = vld1q_s16(fa + j), y = vld1q_s16(f + j), u = vld1q_s16(fa + j + 8),
++                                v = vld1q_s16(f + j + 8);
++                s0 = vmlal_s16(s0, vget_low_s16(x), vget_low_s16(y));
++                s1 = vmlal_high_s16(s1, x, y);
++                s2 = vmlal_s16(s2, vget_low_s16(u), vget_low_s16(v));
++                s3 = vmlal_high_s16(s3, u, v);
++            }
++            g[b] += (double)(vaddlvq_s32(s0) + vaddlvq_s32(s1) + vaddlvq_s32(s2) + vaddlvq_s32(s3));
++        }
++    }
++#else
++    for (int a = 0; a <= n; a++)
++        for (int b = 0; b <= a; b++) {
++            int64_t s = 0;
++            const int16_t *x = F + (size_t)a * SB, *y = F + (size_t)b * SB;
++            for (int j = 0; j < SB; j++) s += (int32_t)x[j] * y[j];
++            G[(size_t)a * (n + 1) + b] += (double)s;
++        }
++#endif
++}
++/* least squares on whole rows, every step-th one; wt = integer weight per noise class (0..32), cls NULL: all 16 */
++static void fit(const plane *p, const uint8_t *occ, const uint8_t *cls, const int16_t *wt, int z0, int z1, int step,
++                int first, int prune, params *out, fitmem *m_) {
++    const int e = p->e, np = first ? 4 * RA : NP, nt = 2 * np + 3, n = nt + 1;
++    ptrdiff_t o[NP];
++    pair_offsets(p, o);
++    ptrdiff_t of[NF];
++    for (int k = 0; k < np; k++) of[2 * k] = o[k], of[2 * k + 1] = o[k] + 1;
++    for (int k = 0; k < 3; k++) of[2 * np + k] = -1 - k;
++    int16_t *F = m_->F;
++    double *G = m_->G, *A = m_->A, B[NF];
++    memset(G, 0, sizeof m_->G);
++    /* gram_block works on four columns at a time and may run past the last one, which must then add nothing */
++    memset(F + (size_t)(n + 1) * SB, 0, 2 * (size_t)4 * SB);
++    int m = 0;
++    for (int z = z0; z < z1; z++)
++        for (int y = (step - (z * 5) % step) % step; y < e; y += step) {
++            const size_t i = ((size_t)z * e + y) * e;
++            const uint16_t *v = p->v + AT(p, z, y, 0), *c = v + (first ? -p->rp : -p->sp);
++            int16_t w[128];
++            int any = 0;
++            if (cls)
++                for (int x = 0; x < e; x++) w[x] = occ[i + x] ? wt[cls[i + x]] : 0;
++            else
++                for (int x = 0; x < e; x++) w[x] = occ[i + x] ? 16 : 0;
++            for (int x = 0; x < e; x++) any |= w[x];
++            if (!any) continue;
++#define COL(k, expr)                                                                                                   \
++    {                                                                                                                  \
++        int16_t *f = F + (size_t)(k) * SB + m;                                                                         \
++        for (int x = 0; x < e; x++) {                                                                                  \
++            int q = (expr) * w[x];                                                                                     \
++            f[x] = (int16_t)(q > 4095 ? 4095 : q < -4095 ? -4095 : q);                                                 \
++        }                                                                                                              \
++    }
++            for (int k = 0; k < nt; k++) {
++                const uint16_t *u = v + of[k];
++                COL(k, u[x] - c[x])
++            }
++            COL(nt, 8) COL(n, v[x] - c[x]) m += e;
++            if (m == SB) gram_block(F, n, G), m = 0;
++        }
++    if (m) {
++        for (int k = 0; k <= n; k++) memset(F + (size_t)k * SB + m, 0, 2 * (size_t)(SB - m));
++        gram_block(F, n, G);
++    }
++    for (int a = 0; a < n; a++) {
++        for (int b = 0; b <= a; b++) A[(size_t)a * n + b] = G[(size_t)a * (n + 1) + b];
++        A[(size_t)a * n + a] += 1;
++        B[a] = G[(size_t)n * (n + 1) + a];
++    }
++    if (!first) out->keep = (1ull << NP) - 1;
++    if (!first && prune) { /* backward elimination in one step: error added by removing a pair is b' (A^-1)_SS^-1 b */
++        double *L = m_->L, *X = m_->X;
++        memcpy(L, A, sizeof(double) * n * n);
++        double B0[NF], sa[NP] = {0}, sc2[NP] = {0}, sd[NP] = {0};
++        memcpy(B0, B, sizeof B0);
++        solve(L, B, n);
++        for (int i = 0; i < n; i++) {
++            double *restrict xi = X + (size_t)i * n;
++            memset(xi, 0, sizeof(double) * n);
++            xi[i] = 1; /* X = L^-1, row by row */
++            for (int k = 0; k < i; k++) {
++                const double l = L[(size_t)i * n + k];
++                const double *xk = X + (size_t)k * n;
++                for (int c = 0; c <= k; c++) xi[c] -= l * xk[c];
++            }
++            const double q = 1 / L[(size_t)i * n + i];
++            for (int c = 0; c <= i; c++) xi[c] *= q;
++            for (int k = 0; k < NP; k++) {
++                const double u = xi[2 * k], v = xi[2 * k + 1];
++                sa[k] += u * u;
++                sc2[k] += u * v;
++                sd[k] += v * v;
++            }
++        }
++        double score[NP];
++        for (int k = 0; k < NP; k++) {
++            const double a = sa[k], c = sc2[k], d = sd[k], b0 = B[2 * k], b1 = B[2 * k + 1];
++            score[k] = (b0 * b0 * d - 2 * b0 * b1 * c + b1 * b1 * a) / (a * d - c * c + 1e-300);
++        }
++        for (int k = 0; k < NP; k++)
++            if (o[k] == -(ptrdiff_t)p->sp - 1 || o[k] + 1 == -(ptrdiff_t)p->sp - 1 || o[k] == -(ptrdiff_t)p->sp ||
++                o[k] + 1 == -(ptrdiff_t)p->sp)
++                score[k] = 1e300;
++        for (int c = 0; c < NP - KEEP; c++) {
++            int m = 0;
++            for (int k = 1; k < NP; k++)
++                if (score[k] < score[m]) m = k;
++            score[m] = 2e300;
++            out->keep &= ~(1ull << m);
++        }
++        memcpy(B, B0, sizeof B0);
++        for (int k = 0; k < NP; k++)
++            if (!(out->keep >> k & 1))
++                for (int i = 2 * k; i < 2 * k + 2; i++) {
++                    for (int j = 0; j < i; j++) A[i * n + j] = 0;
++                    for (int j = i + 1; j < n; j++) A[j * n + i] = 0;
++                    A[i * n + i] = 1;
++                    B[i] = 0;
++                }
++    }
++    solve(A, B, n);
++    /* back to plain weights: the centre voxel takes one minus the sum of the others */
++    int16_t *w = out->w[!first];
++    memset(w, 0, sizeof out->w[0]);
++    double sum = 0;
++    int ci = -1;
++    long isum = 0;
++    const double sc = (1 << FB);
++    for (int k = 0; k < nt; k++) {
++        sum += B[k];
++        if (of[k] == (first ? -(ptrdiff_t)p->rp : -(ptrdiff_t)p->sp)) ci = k;
++    }
++    B[ci] += 1 - sum;
++    for (int k = 0; k < nt; k++) {
++        double q = rint(B[k] * sc / (1 << WS));
++        q = q > 8000 >> WS ? 8000 >> WS : q < -(8000 >> WS) ? -(8000 >> WS) : q;
++        int v = (int)q * (1 << WS);
++        w[k < 2 * np ? k : 2 * NP + k - 2 * np] = (int16_t)v;
++        isum += v;
++    }
++    w[ci] = (int16_t)(w[ci] + (1 << FB) - isum);
++    double bb = B[nt] * 8 * sc / 64;
++    bb = bb > 32000 ? 32000 : bb < -32000 ? -32000 : bb;
++    out->bias[!first] = (int32_t)rint(bb) * 64;
++}
++static void predict_all(plane *p, const params *P, const uint8_t *occ, int32_t *pr) {
++    const int e = p->e;
++    taps tp[2];
++    make_taps(p, P, tp);
++    for (int z = 0; z < e; z++)
++        for (int y = 0; y < e; y++) {
++            int32_t *restrict A = pr + ((size_t)z * e + y) * e;
++            const int16_t *w = P->w[z > 0] + 2 * NP;
++            uint16_t *v = p->v + AT(p, z, y, 0);
++            uint8_t *restrict r = p->r + AT(p, z, y, 0);
++            const uint8_t *oc = occ + ((size_t)z * e + y) * e;
++            row_pred(p, z, y, &tp[z > 0], P->bias[z > 0], A);
++            /* the decoder starts a row with the first voxel of the row above; later rows see this row's own pad */
++            const uint16_t own = v[-1], l = y ? v[-p->rp] : z ? p->v[AT(p, z - 1, 0, 0)] : 0;
++            v[-1] = v[-2] = v[-3] = l;
++            const int w0 = w[0], w1 = w[1], w2 = w[2];
++            for (int x = 0; x < e; x++) A[x] += w0 * v[x - 1] + w1 * v[x - 2] + w2 * v[x - 3];
++            v[-1] = v[-2] = v[-3] = own;
++            for (int x = 0; x < e; x++) {
++                int d = (v[x] << FB) - A[x];
++                d = (d < 0 ? -d : d) >> 9;
++                d = d > 255 ? 255 : d;
++                r[x] = (uint8_t)(oc[x] ? d : 0);
++            }
++        }
++}
++static int encode(const uint8_t *src, int e, uint8_t *out, size_t cap, size_t *size) {
++    (void)cap;
++    const size_t n = (size_t)e * e * e;
++    const int nb = e / 4;
++    const size_t blocks = (size_t)nb * nb * nb;
++    cost_init();
++    plane p = {0};
++    uint8_t *occ = malloc(n), *zero = malloc(blocks), *cls = malloc(n), *esc = malloc(n);
++    int32_t *pr = malloc(n * 4);
++    uint16_t *act = malloc(n * 2), *code = malloc(n * 2), *words = malloc(n * 4 + 1024);
++    esym *es = malloc(sizeof(esym) * NTAB * (2 * DW + 2));
++    fitmem *fm = aligned_alloc(64, (sizeof(fitmem) + 63) / 64 * 64);
++    uint32_t (*hh)[2 * DW + 2] = calloc(NTAB, sizeof *hh);
++    int rc = -1;
++    if (!fm || !hh || !plane_new(&p, e) || !occ || !zero || !pr || !cls || !act || !code || !esc || !words || !es ||
++        !cost_tab || !freq_tab)
++        goto done;
++    size_t nz = 0, no = 0;
++    for (size_t b = 0; b < blocks; b++) {
++        const int bz = (int)(b / nb / nb) * 4, by = (int)(b / nb % nb) * 4, bx = (int)(b % nb) * 4;
++        uint32_t any = 0;
++        for (int q = 0; q < 16; q++) {
++            uint32_t u;
++            memcpy(&u, src + ((size_t)(bz + q / 4) * e + by + q % 4) * e + bx, 4);
++            any |= u;
++        }
++        zero[b] = !any;
++        nz += !any;
++        for (int q = 0; q < 16; q++) memset(occ + ((size_t)(bz + q / 4) * e + by + q % 4) * e + bx, any != 0, 4);
++    }
++    no = n - nz * 64;
++    for (int z = 0; z < e; z++)
++        for (int y = 0; y < e; y++) {
++            row_begin(&p, z, y);
++            uint16_t *restrict v = p.v + AT(&p, z, y, 0);
++            const uint8_t *s = src + ((size_t)z * e + y) * e;
++            for (int x = 0; x < e; x++) v[x] = s[x];
++            row_end(&p, z, y);
++        }
++    bw b = {out, 0, 0};
++    put(&b, 'F', 8);
++    put(&b, 'Z', 8);
++    put(&b, 2, 8);
++    put(&b, e == 64 ? 6 : 7, 8);
++    params P;
++    memset(&P, 0, sizeof P);
++    if (no) {
++        int step = STRIDE;
++        if (no < n / 2) step = (step + 1) / 2;
++        if (no < n / 8) step = 1;
++        if (e == 128) step = step * 3;
++        if (step % 5 == 0) step++;
++        fit(&p, occ, NULL, NULL, 0, 1, 1, 1, 0, &P, fm);
++        fit(&p, occ, NULL, NULL, 1, e, no < n / 8 ? 1 : (step * 2 + 1) % 5 ? step * 2 + 1 : step * 2 + 2, 0, 0, &P, fm);
++        for (int it = 0; it < 2; it++) {
++            predict_all(&p, &P, occ, pr);
++            uint32_t hist[4096];
++            memset(hist, 0, sizeof hist);
++            for (int z = 0; z < e; z++)
++                for (int y = 0; y < e; y++) row_act(&p, z, y, act + ((size_t)z * e + y) * e);
++            for (size_t i = 0; i < n; i++) hist[act[i] & 4095] += occ[i]; /* activity is at most 14*255 */
++            {
++                size_t cum = 0;
++                int a = 0;
++                while (a < 4095 && (cum += hist[a]) * FZ_K < no * (FZ_K - 1)) a++;
++                int sh = 0;
++                while (a * 5 / 4 >> sh > 120) sh++;
++                P.sh = (uint8_t)sh;
++            }
++            const int sh = P.sh;
++            memset(hist, 0, sizeof hist);
++            for (int z = 0; z < e; z++)
++                for (int y = 0; y < e; y++) {
++                    const uint8_t *r = p.r + AT(&p, z, y, 0);
++                    const size_t i = ((size_t)z * e + y) * e;
++                    uint16_t *restrict q = act + i;
++                    for (int x = 0; x < e; x++) q[x] = (uint16_t)level(q[x], 2 * r[x - 1] + r[x - 2], sh);
++                }
++            for (size_t i = 0; i < n; i++) hist[act[i]] += occ[i];
++            size_t cum = 0;
++            int k = 0;
++            for (int a = 0; a < 128 && k < FZ_K - 1; a++) {
++                cum += hist[a];
++                while (k < FZ_K - 1 && cum * FZ_K >= no * (size_t)(k + 1)) P.th[k++] = (uint8_t)a;
++            }
++            while (k < FZ_K - 1) P.th[k++] = 127;
++            uint8_t lut[128];
++            make_lut(&P, lut);
++            for (size_t i = 0; i < n; i++) cls[i] = lut[act[i]];
++            if (it) break;
++            double v[FZ_K] = {0}, c[FZ_K] = {0}, lo = 1e9, q[FZ_K];
++            for (size_t i = 0; i < n; i += 3)
++                if (occ[i]) {
++                    const double d = src[i] - pr[i] * (1 / 4096.);
++                    v[cls[i]] += d * d;
++                    c[cls[i]]++;
++                }
++            int16_t wt[FZ_K];
++            for (int i = 0; i < FZ_K; i++) {
++                q[i] = c[i] ? sqrt(v[i] / c[i] + .03) : 1e9;
++                if (q[i] < lo) lo = q[i];
++            }
++            for (int i = 0; i < FZ_K; i++) {
++                double r = rint(32 * lo / q[i]);
++                wt[i] = (int16_t)(r < 1 ? 1 : r);
++            }
++            fit(&p, occ, cls, wt, 1, e, step, 0, 1, &P, fm);
++        }
++    }
++    put(&b, nz != 0, 1);
++    if (nz) {
++        put(&b, zero[0], 1);
++        size_t i = 0;
++        while (i < blocks) {
++            size_t j = i;
++            while (j < blocks && zero[j] == zero[i]) j++;
++            rice(&b, (unsigned)(j - i - 1), 3);
++            i = j;
++        }
++    }
++    if (!no) {
++        *size = b.n;
++        rc = 0;
++        goto done;
++    }
++    {
++        /* code = table << 8 | symbol index */
++        for (size_t r = 0; r < n; r += e) {
++            const int32_t *restrict A = pr + r;
++            const uint8_t *restrict s = src + r, *restrict c = cls + r;
++            uint16_t *restrict q = code + r;
++            for (int x = 0; x < e; x++) {
++                int bs = (A[x] + 2048) >> FB;
++                bs = bs < 0 ? 0 : bs;
++                bs = bs > 255 ? 255 : bs;
++                const int f = A[x] - (bs << FB), g = f >> 31;
++                int h = ((f ^ g) - g) >> (FB - 1 - LHP);
++                h = h > HP - 1 ? HP - 1 : h;
++                int d = s[x] - bs;
++                d = (d ^ g) - g;
++                d += DW;
++                d = ((d < 0) | (d > 2 * DW)) ? 2 * DW + 1 : d;
++                q[x] = (uint16_t)((c[x] * HP + h) << 8 | d);
++            }
++        }
++        for (size_t i = 0; i < n; i++) hh[code[i] >> 8][code[i] & 255] += occ[i];
++        for (int k = 0; k < FZ_K; k++) {
++            double v = 0, c = 0;
++            for (int h = 0; h < HP; h++)
++                for (int d = 0; d <= 2 * DW; d++) {
++                    const uint32_t u = hh[k * HP + h][d];
++                    const double t = d - DW - (2 * h + 1) / (4. * HP);
++                    if (u) v += u * t * t, c += u;
++                }
++            if (!c && !hh[k * HP][2 * DW + 1]) {
++                P.s[k] = k ? P.s[k - 1] : 0;
++                P.g[k] = k ? P.g[k - 1] : 24;
++                continue;
++            }
++            int gc = c ? (int)rint(6 * (log2(sqrt(v / c) + .02) + 4)) : NG - 1, g0 = gc - 12, g1 = gc + 3;
++            if (g0 < 0) g0 = 0;
++            if (g1 > NG - 1) g1 = NG - 1;
++            if (g0 > g1) g0 = g1;
++            float best = 1e30f;
++            int a = 0, z = 2 * DW + 1;
++            for (; a < 2 * DW + 1; a++) {
++                uint32_t u = 0;
++                for (int h = 0; h < HP; h++) u |= hh[k * HP + h][a];
++                if (u) break;
++            }
++            while (z > a) {
++                uint32_t u = 0;
++                for (int h = 0; h < HP; h++) u |= hh[k * HP + h][z];
++                if (u) break;
++                z--;
++            }
++            static const int W16 = 16;
++            const int m0 = a, m1 = a + (z - a + W16) / W16 * W16;
++            float Hf[HP][2 * DW + 2 + 16];
++            for (int h = 0; h < HP; h++)
++                for (int d = m0; d < m1; d++) Hf[h][d - m0] = d <= z ? (float)(int)hh[k * HP + h][d] : 0;
++            for (int s = 0; s < NSH; s++)
++                for (int g = g0; g <= g1; g++) {
++                    float L = 0;
++                    for (int h = 0; h < HP; h++) {
++                        const float *C = cost_tab[s * NG + g][h];
++                        vf16 t = {0};
++                        for (int d = m0; d < m1; d += 16) {
++                            vf16 x, y;
++                            memcpy(&x, Hf[h] + d - m0, 64);
++                            memcpy(&y, C + d, 64);
++                            t += x * y;
++                        }
++                        float u = 0;
++                        for (int i = 0; i < 16; i++) u += t[i];
++                        L += u;
++                    }
++                    if (L < best) best = L, P.s[k] = (uint8_t)s, P.g[k] = (uint8_t)g;
++                }
++        }
++        put_params(&b, &P);
++        for (int k = 0; k < NTAB; k++) {
++            const uint16_t *f = freq_tab[P.s[k / HP] * NG + P.g[k / HP]][k % HP];
++            uint32_t c = 0;
++            for (int d = 0; d < 2 * DW + 1; d++)
++                if (f[d]) esym_init(&es[(size_t)k * (2 * DW + 2) + d], c, f[d], 0), c += f[d];
++            esym x;
++            esym_init(&x, c, f[2 * DW + 1], 1);
++            es[(size_t)k * (2 * DW + 2) + 2 * DW + 1] = x;
++            for (int d = 0; d < 2 * DW + 1; d++)
++                if (!f[d]) es[(size_t)k * (2 * DW + 2) + d] = x;
++        }
++        uint32_t S[2][32];
++        for (int i = 0; i < 64; i++) S[i >> 5][i & 31] = LOW;
++        size_t wn = 0, ne = 0;
++        for (int t = (e - 1) * (DL + 1); t >= 0; t--) {
++            int z0;
++            const int nl = wave(t, e, &z0);
++            if (nl <= 0) continue;
++            size_t ri[32];
++            for (int j = 0; j < nl; j++) ri[j] = ((size_t)(z0 + j) * e + t - DL * (z0 + j)) * e;
++            for (int x = e - 1; x >= 0; x--) {
++                uint32_t *Q = S[x & 1];
++                for (int j = nl - 1; j >= 0; j--) {
++                    const size_t i = ri[j] + x;
++                    if (!occ[i]) continue;
++                    const unsigned q = code[i];
++                    const esym *y = &es[(size_t)(q >> 8) * (2 * DW + 2) + (q & 255)];
++                    uint32_t s = Q[j];
++                    if (__builtin_expect(y->esc, 0)) {
++                        int32_t P1 = pr[i];
++                        int bs, fl, h;
++                        split(P1, &bs, &fl, &h);
++                        const int d = src[i] - bs;
++                        esc[ne++] = (uint8_t)(fl ? -d : d);
++                    }
++                    words[wn] = (uint16_t)s;
++                    const int m = s >= y->max;
++                    wn += m;
++                    s >>= m * 16;
++                    Q[j] = s + y->bias + (uint32_t)(((uint64_t)s * y->rcp) >> 32 >> y->shift) * y->cmpl;
++                }
++            }
++        }
++        uint8_t *q = out + b.n;
++        put32(q, (uint32_t)ne);
++        put32(q + 4, (uint32_t)wn);
++        q += 8;
++        const int ns = e == 64 ? 16 : 32;
++        for (int h = 0; h < 2; h++)
++            for (int i = 0; i < ns; i++) put32(q, S[h][i]), q += 4;
++        for (size_t i = 0; i < ne; i++) *q++ = esc[ne - 1 - i];
++        for (size_t i = 0; i < wn; i++) memcpy(q, &words[wn - 1 - i], 2), q += 2;
++        *size = (size_t)(q - out);
++        rc = 0;
++    }
++done:
++    plane_free(&p);
++    free(occ);
++    free(zero);
++    free(pr);
++    free(cls);
++    free(act);
++    free(code);
++    free(esc);
++    free(words);
++    free(es);
++    free(fm);
++    free(hh);
++    return rc;
++}
++/* ---- decoder ---- */
++#if LEVEL >= 3
++/* sixteen table loads; hardware gathers are slow on many CPUs since their 2023 microcode */
++static inline __attribute__((always_inline)) __m512i load16(const uint32_t *T, __m512i ix) {
++    uint64_t q[8] __attribute__((aligned(64)));
++    _mm512_store_si512(q, ix);
++    __m128i r[4];
++    for (int i = 0; i < 4; i++) {
++        const uint64_t a = q[2 * i], b = q[2 * i + 1];
++        r[i] = _mm_unpacklo_epi64(_mm_insert_epi32(_mm_cvtsi32_si128((int)T[(uint32_t)a]), (int)T[a >> 32], 1),
++                                  _mm_insert_epi32(_mm_cvtsi32_si128((int)T[(uint32_t)b]), (int)T[b >> 32], 1));
++    }
++    return _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_inserti128_si256(_mm256_castsi128_si256(r[0]), r[1], 1)),
++                              _mm256_inserti128_si256(_mm256_castsi128_si256(r[2]), r[3], 1), 1);
++}
++#endif
++static int decode(const uint8_t *in, size_t size, uint8_t *dst, int e) {
++    br b = {in, size, 4, 0, 0};
++    const int nb = e / 4;
++    const size_t blocks = (size_t)nb * nb * nb;
++    uint8_t *zero = calloc(blocks, 1);
++    plane p = {0};
++    uint32_t *T = NULL;
++    uint8_t *pay = NULL;
++    decmem *m_ = NULL;
++    int rc = -1;
++    size_t nz = 0;
++    if (!zero) return -1;
++    if (get(&b, 1)) {
++        int cur = get(&b, 1);
++        size_t i = 0;
++        while (i < blocks) {
++            size_t r = (size_t)unrice(&b, 3) + 1;
++            if (b.bad || r > blocks - i) goto done;
++            if (cur) memset(zero + i, 1, r), nz += r;
++            i += r;
++            cur ^= 1;
++        }
++    }
++    if (nz == blocks) {
++        memset(dst, 0, (size_t)e * e * e);
++        rc = 0;
++        goto done;
++    }
++    params P;
++    if (get_params(&b, &P)) goto done;
++    const uint8_t *q = in + b.i + (b.b != 0);
++    const uint8_t *end = in + size;
++    const int ns = e == 64 ? 16 : 32;
++    if (end - q < 8 + 8 * ns) goto done;
++    size_t ne = rd32(q), wn = rd32(q + 4);
++    q += 8;
++    uint32_t S[2][32] __attribute__((aligned(64)));
++    memset(S, 0, sizeof S);
++    for (int h = 0; h < 2; h++)
++        for (int i = 0; i < ns; i++) S[h][i] = rd32(q), q += 4;
++    if ((size_t)(end - q) < ne || (size_t)(end - q) - ne != 2 * wn) goto done;
++    const uint8_t *esc = q, *esc_end = q + ne;
++    q += ne;
++    pay = malloc(2 * wn + 128);
++    T = aligned_alloc(64, ((size_t)NTAB * 4 << TB) + 64);
++    m_ = aligned_alloc(64, sizeof *m_);
++    if (!pay || !m_ || !T || !plane_new(&p, e)) goto done;
++    memcpy(pay, q, 2 * wn);
++    memset(pay + 2 * wn, 0, 128);
++    const uint8_t *w = pay, *wend = pay + 2 * wn;
++    if (!tables_init()) goto done;
++#if LEVEL == 1 || LEVEL == 2
++    uint32_t ramp[8];
++    for (int i = 0; i < 8; i++) ramp[i] = (uint32_t)i << 21;
++#endif
++    for (int k = 0; k < NTAB; k++) {
++        const int id = P.s[k / HP] * NG + P.g[k / HP], h = k % HP;
++        const uint16_t *f = freq_tab[id][h];
++        uint32_t *t = T + ((size_t)k << TB);
++        int at = 0;
++        /* entry: d:8 | escape:1 | freq:12 (<<9) | slot-cum:11 (<<21); stores may run past a symbol, the next one
++         * overwrites */
++        for (int d = freq_span[id][h][0]; d <= 2 * DW + 1; d++) {
++            if (d > freq_span[id][h][1]) d = 2 * DW + 1;
++            const int n = f[d];
++            if (!n) continue;
++            const uint32_t en = (d == 2 * DW + 1 ? 256u : (uint32_t)(uint8_t)(d - DW)) | (uint32_t)n << 9;
++#if LEVEL >= 3
++            __m512i v = _mm512_add_epi32(
++                _mm512_set1_epi32((int)en),
++                _mm512_slli_epi32(_mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), 21));
++            const __m512i st = _mm512_set1_epi32(16 << 21);
++            for (int i = 0; i < n; i += 16) _mm512_storeu_si512(t + at + i, v), v = _mm512_add_epi32(v, st);
++#elif LEVEL
++            V v = Vadd(Vset(en), Vld32(ramp));
++            const V st = Vset(VW << 21);
++            for (int i = 0; i < n; i += VW) Vst32(t + at + i, v), v = Vadd(v, st);
++#else
++            for (int i = 0; i < n; i++) t[at + i] = en | (uint32_t)i << 21;
++#endif
++            at += n;
++        }
++    }
++    taps tp[2];
++    make_taps(&p, &P, tp);
++    uint8_t lut[128] __attribute__((aligned(64)));
++    make_lut(&P, lut);
++    int32_t (*A)[128] = m_->A;
++    uint8_t (*C)[128] = m_->C;
++#if LEVEL
++    int32_t (*At)[32] = m_->At;
++    uint8_t (*Ct)[32] = m_->Ct, (*Vt)[32] = m_->Vt, (*Rt)[32] = m_->Rt;
++#endif
++#if LEVEL == 1 || LEVEL == 2
++    uint32_t lutT[128];
++    for (int i = 0; i < 128; i++) lutT[i] = (uint32_t)lut[i] << (TB + LHP);
++#endif
++    for (int t = 0; t <= (e - 1) * (DL + 1); t++) {
++        int z0, nl = wave(t, e, &z0);
++        if (nl <= 0) continue;
++        uint16_t left[32] = {0};
++        int16_t wr[3][32] = {{0}};
++        uint32_t bm[32];
++        const uint32_t all = nl == 32 ? ~0u : (1u << nl) - 1;
++        (void)all; /* the plain C path does not need it */
++        memset(bm, 0, sizeof bm);
++        for (int j = 0; j < nl; j++) {
++            const int z = z0 + j, y = t - DL * z;
++            row_begin(&p, z, y);
++            row_pred(&p, z, y, &tp[z > 0], P.bias[z > 0], A[j]);
++            {
++                uint16_t a[128];
++                row_act(&p, z, y, a);
++                for (int x = 0; x < e; x++) {
++                    const int q = a[x] >> P.sh;
++                    C[j][x] = (uint8_t)(q > 127 ? 127 : q);
++                }
++            }
++            const uint16_t *v = p.v + AT(&p, z, y, 0);
++            left[j] = y ? v[-p.rp] : z ? p.v[AT(&p, z - 1, 0, 0)] : 0;
++            for (int k = 0; k < 3; k++) wr[k][j] = P.w[z > 0][2 * NP + k];
++            const uint8_t *zb = zero + ((size_t)(z / 4) * nb + y / 4) * nb;
++            if (nz)
++                for (int x = 0; x < nb; x++) bm[x] |= (uint32_t)zb[x] << j;
++        }
++#if LEVEL >= 3
++        {
++            for (int j0 = 0; j0 < nl; j0 += 16)
++                for (int x0 = 0; x0 < e; x0 += 16) { /* transposes */
++                    __m512i a[16], u[16];
++                    for (int i = 0; i < 16; i++) a[i] = _mm512_load_si512(A[j0 + i] + x0);
++                    for (int i = 0; i < 16; i += 2)
++                        u[i] = _mm512_unpacklo_epi32(a[i], a[i + 1]), u[i + 1] = _mm512_unpackhi_epi32(a[i], a[i + 1]);
++                    for (int i = 0; i < 16; i += 4)
++                        a[i] = _mm512_unpacklo_epi64(u[i], u[i + 2]), a[i + 1] = _mm512_unpackhi_epi64(u[i], u[i + 2]),
++                        a[i + 2] = _mm512_unpacklo_epi64(u[i + 1], u[i + 3]),
++                        a[i + 3] = _mm512_unpackhi_epi64(u[i + 1], u[i + 3]);
++                    for (int i = 0; i < 4; i++) {
++                        u[i] = _mm512_shuffle_i32x4(a[i], a[i + 4], 0x88);
++                        u[i + 4] = _mm512_shuffle_i32x4(a[i], a[i + 4], 0xdd);
++                        u[i + 8] = _mm512_shuffle_i32x4(a[i + 8], a[i + 12], 0x88);
++                        u[i + 12] = _mm512_shuffle_i32x4(a[i + 8], a[i + 12], 0xdd);
++                    }
++                    for (int i = 0; i < 4; i++) {
++                        _mm512_store_si512(At[x0 + i] + j0, _mm512_shuffle_i32x4(u[i], u[i + 8], 0x88));
++                        _mm512_store_si512(At[x0 + i + 8] + j0, _mm512_shuffle_i32x4(u[i], u[i + 8], 0xdd));
++                        _mm512_store_si512(At[x0 + i + 4] + j0, _mm512_shuffle_i32x4(u[i + 4], u[i + 12], 0x88));
++                        _mm512_store_si512(At[x0 + i + 12] + j0, _mm512_shuffle_i32x4(u[i + 4], u[i + 12], 0xdd));
++                    }
++                    __m128i c[16], d[16];
++                    for (int i = 0; i < 16; i++) c[i] = _mm_load_si128((const __m128i *)(C[j0 + i] + x0));
++                    for (int r = 0; r < 4; r++) {
++                        for (int i = 0; i < 8; i++)
++                            d[2 * i] = _mm_unpacklo_epi8(c[i], c[i + 8]),
++                                  d[2 * i + 1] = _mm_unpackhi_epi8(c[i], c[i + 8]);
++                        memcpy(c, d, sizeof c);
++                    }
++                    for (int i = 0; i < 16; i++) _mm_store_si128((__m128i *)(Ct[x0 + i] + j0), c[i]);
++                }
++            const int nh = nl > 16 ? 2 : 1;
++            __m512i e1[2], e2[2], v1[2], v2[2], v3[2], w12[2], w3[2], St[2][2];
++            for (int h = 0; h < nh; h++) {
++                const __m512i l = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(left + 16 * h)));
++                v1[h] = v2[h] = v3[h] = l;
++                e1[h] = e2[h] = _mm512_setzero_si512();
++                w12[h] = _mm512_or_si512(
++                    _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(wr[0] + 16 * h))),
++                    _mm512_slli_epi32(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i *)(wr[1] + 16 * h))),
++                                      16));
++                w3[h] = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(wr[2] + 16 * h)));
++                for (int k = 0; k < 2; k++) St[k][h] = _mm512_load_si512(S[k] + 16 * h);
++            }
++            const __m128i csh = _mm_cvtsi32_si128(P.sh);
++#if LEVEL == 4
++            const __m512i lut0 = _mm512_load_si512(lut), lut1 = _mm512_load_si512(lut + 64);
++#else
++            uint32_t lut32[128];
++            for (int i = 0; i < 128; i++) lut32[i] = lut[i];
++#endif
++            const __m512i kr = _mm512_set1_epi32(2048), k255 = _mm512_set1_epi32(255), kz = _mm512_setzero_si512(),
++                          kh = _mm512_set1_epi32(HP - 1), ktb = _mm512_set1_epi32((1 << TB) - 1),
++                          klow = _mm512_set1_epi32(LOW), kf = _mm512_set1_epi32(4095);
++            for (int x = 0; x < e; x++) {
++                const uint32_t on = all & ~bm[x >> 2];
++                for (int h = 0; h < nh; h++) {
++                    const __mmask16 m = (__mmask16)(on >> 16 * h);
++                    __m512i pr = _mm512_add_epi32(_mm512_load_si512(At[x] + 16 * h), _mm512_madd_epi16(w3[h], v3[h]));
++                    pr = _mm512_add_epi32(
++                        pr, _mm512_madd_epi16(w12[h], _mm512_or_si512(v1[h], _mm512_slli_epi32(v2[h], 16))));
++                    const __m512i bs = _mm512_min_epi32(
++                                      _mm512_max_epi32(_mm512_srai_epi32(_mm512_add_epi32(pr, kr), FB), kz), k255),
++                                  f = _mm512_sub_epi32(pr, _mm512_slli_epi32(bs, FB));
++                    const __mmask16 fl = _mm512_movepi32_mask(f);
++                    const __m512i hp = _mm512_min_epi32(_mm512_srli_epi32(_mm512_abs_epi32(f), FB - 1 - LHP), kh);
++
++                    const __m512i lv = _mm512_min_epi32(
++                        _mm512_add_epi32(
++                            _mm512_cvtepu8_epi32(_mm_load_si128((const __m128i *)(Ct[x] + 16 * h))),
++                            _mm512_srl_epi32(_mm512_add_epi32(_mm512_add_epi32(e1[h], e1[h]), e2[h]), csh)),
++                        _mm512_set1_epi32(127));
++#if LEVEL == 4
++                    const __m512i cl = _mm512_permutex2var_epi8(lut0, lv, lut1);
++#else
++                    const __m512i cl = load16(lut32, lv);
++#endif
++                    __m512i s = St[x & 1][h];
++                    const __m512i en = _mm512_maskz_mov_epi32(
++                        m, load16(T, _mm512_maskz_mov_epi32(
++                                         m, _mm512_add_epi32(_mm512_slli_epi32(hp, TB),
++                                                             _mm512_add_epi32(_mm512_slli_epi32(cl, TB + LHP),
++                                                                              _mm512_and_si512(s, ktb))))));
++                    __m512i s2 = _mm512_add_epi32(
++                        _mm512_mullo_epi32(_mm512_and_si512(_mm512_srli_epi32(en, 9), kf), _mm512_srli_epi32(s, TB)),
++                        _mm512_srli_epi32(en, 21));
++                    const __mmask16 rn = _mm512_mask_cmplt_epu32_mask(m, s2, klow);
++                    s2 = _mm512_mask_or_epi32(
++                        s2, rn, _mm512_slli_epi32(s2, 16),
++                        _mm512_maskz_expand_epi32(rn, _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)w))));
++                    w += 2 * __builtin_popcount(rn);
++                    if (w > wend) goto done;
++                    St[x & 1][h] = _mm512_mask_mov_epi32(s, m, s2);
++                    __m512i d = _mm512_srai_epi32(_mm512_slli_epi32(en, 24), 24);
++                    d = _mm512_mask_sub_epi32(d, fl, kz, d);
++                    __m512i v = _mm512_maskz_and_epi32(m, _mm512_add_epi32(bs, d), k255);
++                    const __mmask16 es = _mm512_test_epi32_mask(en, _mm512_set1_epi32(256));
++                    if (__builtin_expect(es, 0)) {
++                        int32_t vv[16], bb[16];
++                        _mm512_storeu_si512(vv, v);
++                        _mm512_storeu_si512(bb, bs);
++                        for (int i = 0; i < 16; i++)
++                            if (es >> i & 1) {
++                                if (esc == esc_end) goto done;
++                                int dd = (int8_t)*esc;
++                                dd = *esc++;
++                                vv[i] = (bb[i] + ((fl >> i & 1) ? -dd : dd)) & 255;
++                            }
++                        v = _mm512_loadu_si512(vv);
++                    }
++                    const __m512i r = _mm512_min_epi32(
++                        _mm512_srli_epi32(_mm512_abs_epi32(_mm512_sub_epi32(_mm512_slli_epi32(v, FB), pr)), 9), k255);
++                    _mm_store_si128((__m128i *)(Vt[x] + 16 * h), _mm512_cvtepi32_epi8(v));
++                    _mm_store_si128((__m128i *)(Rt[x] + 16 * h), _mm512_maskz_cvtepi32_epi8(m, r));
++                    v3[h] = v2[h];
++                    v2[h] = v1[h];
++                    v1[h] = v;
++                    e2[h] = e1[h];
++                    e1[h] = _mm512_maskz_mov_epi32(m, r);
++                }
++            }
++            for (int h = 0; h < nh; h++)
++                for (int k = 0; k < 2; k++) _mm512_store_si512(S[k] + 16 * h, St[k][h]);
++            for (int j0 = 0; j0 < nl; j0 += 16)
++                for (int x0 = 0; x0 < e; x0 += 16)
++                    for (int which = 0; which < 2; which++) {
++                        __m128i c[16], d[16];
++                        const uint8_t (*X)[32] = (const uint8_t (*)[32])(which ? Rt : Vt);
++                        for (int i = 0; i < 16; i++) c[i] = _mm_load_si128((const __m128i *)(X[x0 + i] + j0));
++                        for (int r = 0; r < 4; r++) {
++                            for (int i = 0; i < 8; i++)
++                                d[2 * i] = _mm_unpacklo_epi8(c[i], c[i + 8]),
++                                      d[2 * i + 1] = _mm_unpackhi_epi8(c[i], c[i + 8]);
++                            memcpy(c, d, sizeof c);
++                        }
++                        for (int i = 0; i < 16 && j0 + i < nl; i++) {
++                            const int z = z0 + j0 + i, y = t - DL * z;
++                            if (which) _mm_storeu_si128((__m128i *)(p.r + AT(&p, z, y, x0)), c[i]);
++                            else
++                                _mm256_storeu_si256((__m256i *)(p.v + AT(&p, z, y, x0)), _mm256_cvtepu8_epi16(c[i])),
++                                    _mm_storeu_si128((__m128i *)(dst + ((size_t)z * e + y) * e + x0), c[i]);
++                        }
++                    }
++        }
++#elif LEVEL
++        {
++            for (int j0 = 0; j0 < nl; j0 += VW)
++                for (int x0 = 0; x0 < e; x0 += VW) {
++                    V a[VW];
++                    for (int i = 0; i < VW; i++) a[i] = Vld32(A[j0 + i] + x0);
++                    Vtranspose(a);
++                    for (int i = 0; i < VW; i++) Vst32(At[x0 + i] + j0, a[i]);
++                }
++            for (int j0 = 0; j0 < nl; j0 += 16)
++                for (int x0 = 0; x0 < e; x0 += 16) {
++                    B16 c[16];
++                    for (int i = 0; i < 16; i++) c[i] = Bld(C[j0 + i] + x0);
++                    Btranspose(c);
++                    for (int i = 0; i < 16; i++) Bst(Ct[x0 + i] + j0, c[i]);
++                }
++            enum { NV = 32 / VW };
++            const int nh = (nl + VW - 1) / VW;
++            V e1[NV], e2[NV], v1[NV], v2[NV], v3[NV], w0[NV], w1[NV], w2[NV], St[2][NV], on[NV];
++            for (int h = 0; h < nh; h++) {
++                int32_t u[4][VW];
++                for (int i = 0; i < VW; i++)
++                    u[0][i] = left[h * VW + i], u[1][i] = wr[0][h * VW + i], u[2][i] = wr[1][h * VW + i],
++                    u[3][i] = wr[2][h * VW + i];
++                v1[h] = v2[h] = v3[h] = Vld32(u[0]);
++                w0[h] = Vld32(u[1]);
++                w1[h] = Vld32(u[2]);
++                w2[h] = Vld32(u[3]);
++                e1[h] = e2[h] = Vset(0);
++                St[0][h] = Vld32(S[0] + VW * h);
++                St[1][h] = Vld32(S[1] + VW * h);
++            }
++            const V kr = Vset(2048), k255 = Vset(255), kz = Vset(0), kh = Vset(HP - 1), ktb = Vset((1 << TB) - 1),
++                    klow = Vset(LOW), kf = Vset(4095), k127 = Vset(127), kesc = Vset(256);
++            const Vcount csh = Vcnt(P.sh);
++            for (int x = 0; x < e; x++) {
++                if (!(x & 3)) {
++                    const uint32_t o32 = all & ~bm[x >> 2];
++                    for (int h = 0; h < nh; h++) on[h] = Vmask(o32 >> VW * h);
++                }
++                V *const Sx = St[x & 1];
++                for (int h = 0; h < nh; h++) {
++                    const V m = on[h];
++                    const V pr = Vadd(Vld32(At[x] + VW * h), Vmac3(v1[h], w0[h], v2[h], w1[h], v3[h], w2[h]));
++                    const V bs = Vmin(Vmax(Vsra(Vadd(pr, kr), FB), kz), k255), f = Vsub(pr, Vsll(bs, FB)),
++                            fl = Vsra(f, 31), hp = Vmin(Vsrl(Vabs(f), FB - 1 - LHP), kh);
++                    const V lv = Vmin(Vadd(Vld8(Ct[x] + VW * h), Vsrlv(Vadd(Vadd(e1[h], e1[h]), e2[h]), csh)), k127),
++                            s = Sx[h];
++                    const V en = Vand(m, Vlookup(T, lutT, lv, Vadd(Vsll(hp, TB), Vand(s, ktb))));
++                    V st = Vadd(Vmul(Vand(Vsrl(en, 9), kf), Vsrl(s, TB)), Vsrl(en, 21));
++                    const V rn = Vand(m, Vgt(klow, st));
++                    const unsigned bits = Vbits(rn);
++                    st = Vsel(rn, Vor(Vsll(st, 16), Vexpand(w, bits)), st);
++                    w += 2 * __builtin_popcount(bits);
++                    if (w > wend) goto done;
++                    Sx[h] = Vsel(m, st, s);
++                    const V d = Vsub(Vxor(Vsra(Vsll(en, 24), 24), fl), fl); /* negated where the fraction is negative */
++                    V v = Vand(m, Vand(Vadd(bs, d), k255));
++                    const unsigned es = Vbits(Vgt(Vand(en, kesc), kz));
++                    if (__builtin_expect(es, 0)) {
++                        int32_t vv[VW], bb[VW], ff[VW];
++                        Vst32(vv, v);
++                        Vst32(bb, bs);
++                        Vst32(ff, fl);
++                        for (int i = 0; i < VW; i++)
++                            if (es >> i & 1) {
++                                if (esc == esc_end) goto done;
++                                const int dd = *esc++;
++                                vv[i] = (bb[i] + (ff[i] ? -dd : dd)) & 255;
++                            }
++                        v = Vld32(vv);
++                    }
++                    const V r = Vand(m, Vmin(Vsrl(Vabs(Vsub(Vsll(v, FB), pr)), 9), k255));
++                    Vst8(Vt[x] + VW * h, v);
++                    Vst8(Rt[x] + VW * h, r);
++                    v3[h] = v2[h];
++                    v2[h] = v1[h];
++                    v1[h] = v;
++                    e2[h] = e1[h];
++                    e1[h] = r;
++                }
++            }
++            for (int h = 0; h < nh; h++)
++                for (int k = 0; k < 2; k++) Vst32(S[k] + VW * h, St[k][h]);
++            for (int j0 = 0; j0 < nl; j0 += 16)
++                for (int x0 = 0; x0 < e; x0 += 16)
++                    for (int which = 0; which < 2; which++) {
++                        B16 c[16];
++                        const uint8_t (*X)[32] = (const uint8_t (*)[32])(which ? Rt : Vt);
++                        for (int i = 0; i < 16; i++) c[i] = Bld(X[x0 + i] + j0);
++                        Btranspose(c);
++                        for (int i = 0; i < 16 && j0 + i < nl; i++) {
++                            const int z = z0 + j0 + i, y = t - DL * z;
++                            if (which) Bst(p.r + AT(&p, z, y, x0), c[i]);
++                            else Bst16(p.v + AT(&p, z, y, x0), c[i]), Bst(dst + ((size_t)z * e + y) * e + x0, c[i]);
++                        }
++                    }
++        }
++#else
++        {
++            int v1[32], v2[32], v3[32];
++            for (int j = 0; j < nl; j++) v1[j] = v2[j] = v3[j] = left[j];
++            for (int x = 0; x < e; x++)
++                for (int j = 0; j < nl; j++) {
++                    const int z = z0 + j, y = t - DL * z;
++                    int v = 0, r = 0;
++                    const int32_t pr = A[j][x] + wr[0][j] * v1[j] + wr[1][j] * v2[j] + wr[2][j] * v3[j];
++                    if (!(bm[x >> 2] >> j & 1)) {
++                        int bs, fl, h;
++                        split(pr, &bs, &fl, &h);
++                        uint32_t *s = &S[x & 1][j];
++                        const uint8_t *rr = p.r + AT(&p, z, y, x);
++                        int ql = C[j][x] + ((2 * rr[-1] + rr[-2]) >> P.sh);
++                        ql = ql > 127 ? 127 : ql;
++                        const uint32_t en = T[((size_t)(lut[ql] * HP + h) << TB) + (*s & ((1 << TB) - 1))];
++                        *s = (en >> 9 & 4095) * (*s >> TB) + (en >> 21);
++                        if (*s < LOW) {
++                            if (w >= wend) goto done;
++                            uint16_t u;
++                            memcpy(&u, w, 2);
++                            w += 2;
++                            *s = *s << 16 | u;
++                        }
++                        int d = (int8_t)en;
++                        if (en & 256) {
++                            if (esc == esc_end) goto done;
++                            d = *esc++;
++                        }
++                        v = (bs + (fl ? -d : d)) & 255;
++                        r = mag(pr, v);
++                    }
++                    p.v[AT(&p, z, y, x)] = (uint16_t)v;
++                    p.r[AT(&p, z, y, x)] = (uint8_t)r;
++                    dst[((size_t)z * e + y) * e + x] = (uint8_t)v;
++                    v3[j] = v2[j];
++                    v2[j] = v1[j];
++                    v1[j] = v;
++                }
++        }
++#endif
++        for (int j = 0; j < nl; j++) row_end(&p, z0 + j, t - DL * (z0 + j));
++    }
++    if (w != wend || esc != esc_end) goto done;
++    for (int h = 0; h < 2; h++)
++        for (int i = 0; i < ns; i++)
++            if (S[h][i] != LOW) goto done;
++    rc = 0;
++done:
++    free(zero);
++    free(T);
++    free(pay);
++    free(m_);
++    plane_free(&p);
++    return rc;
++}
++#undef B16
++#undef Bhi
++#undef Bld
++#undef Blo
++#undef Bst
++#undef Bst16
++#undef Btranspose
++#undef COL
++#undef ISA
++#undef LEVEL
++#undef MADD
++#undef V
++#undef VW
++#undef Vabs
++#undef Vadd
++#undef Vand
++#undef Vbits
++#undef Vcnt
++#undef Vcount
++#undef Vexpand
++#undef Vgt
++#undef Vld32
++#undef Vld8
++#undef Vlookup
++#undef Vmac3
++#undef Vmask
++#undef Vmax
++#undef Vmin
++#undef Vmul
++#undef Vor
++#undef Vsel
++#undef Vset
++#undef Vsll
++#undef Vsra
++#undef Vsrl
++#undef Vsrlv
++#undef Vst32
++#undef Vst8
++#undef Vsub
++#undef Vtranspose
++#undef Vxor
++#undef decode
++#undef dot
++#undef encode
++#undef fit
++#undef gram_block
++#undef load16
++#undef predict_all
++#undef row_act
++#undef row_pred
++#undef solve
++#undef vd8
++#undef vf16
